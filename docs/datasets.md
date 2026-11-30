@@ -6,17 +6,33 @@ directory** with a fixed layout; how the labels got there is adapter-specific.
 
 ## 1. Registry
 
+**Primary benchmark** (GauU-Scene + UAVid) first, then the fallback / context scenes:
+
 | key | dataset path (under `$DATASET_ROOT`) | source | labels | adapter |
 |---|---|---|---|---|
+| `gauu` | `gauu/<scene>` (e.g. `gauu/upper_campus`) | **GauU-Scene** — real drone oblique urban; pre-trained CityGaussianV2 | SegFormer (UAVid) class-only maps | `composite` (class-only) |
+| `uavid` | `uavid` | **UAVid** — real oblique-drone urban, 8 classes | GT semantic classes (segmenter **training** only) | n/a (training set) |
 | `office0` | `office_0/Sequence_1` | Replica | GT class labels | `replica` |
 | `garden`  | `mipnerf360/garden`   | Mip-NeRF 360 | SAM2 instance pseudo-labels | `sam2` |
 | `bicycle` | `mipnerf360/bicycle`  | Mip-NeRF 360 | SAM2 instance pseudo-labels | `sam2` |
+| `tum2twin` | `tum2twin/uas_campus` | TUM2TWIN | reference geometry (LoD/LiDAR/ALS) | `reference` |
 
-`$DATASET_ROOT` defaults to `$HOME_DIR/Dataset`. `garden`/`bicycle` are run by
-pointing a baseline run at the scene (`run_by_id("base_30k", dataset="mipnerf360/garden")`,
-or the CLI `--dataset`), so no manifest edit is needed to run them. `office_0`
-remains the GT-segmentation reference scene; **no second Replica scene is
-required** — the cross-dataset study runs on the two Mip-NeRF 360 scenes above.
+`$DATASET_ROOT` defaults to `$HOME_DIR/Dataset`.
+
+**Roles.** `gauu/<scene>` is the **primary** benchmark: a frozen, pre-trained
+CityGaussianV2 asset pruned by the operator (we do **not** train it). Its per-view
+**class-only** labels come from `uavid` — a SegFormer semantic segmenter trained on
+the UAVid dataset (8 urban classes) and adapted to GauU; the maps are written as a
+**class-only composite** (`class_id * 10000 + 1`) so the pipeline runs with
+`--label_adapter composite` unchanged (§5, spec §2.2). `uavid` is a **training**
+set, not an eval scene. The TUM2TWIN / Replica / Mip-NeRF 360 entries are
+**fallbacks / ablations** (context): `tum2twin` uses the reference-geometry adapter,
+`garden`/`bicycle`/`office0` the 2D routes. Any scenario is run by pointing a run at
+the scene (`run_by_id("base_30k", dataset=…)` or CLI `--dataset`); no manifest edit
+is needed.
+
+Scenes currently ingested:
+- `gauu/upper_campus` — first end-to-end row; `gauu/smbu`, `gauu/lfls` next.
 
 ## 2. Required on-disk layout
 
@@ -26,21 +42,132 @@ required** — the cross-dataset study runs on the two Mip-NeRF 360 scenes above
   sparse/0/                   # COLMAP model, PINHOLE / SIMPLE_PINHOLE camera
   semantic_class/             # OPTIONAL — GT class labels   (adapter: replica)
   semantic_instance/          # OPTIONAL — instance labels    (adapter: sam2)
+  semantic_composite/         # OPTIONAL — (class,instance) or class-only maps (adapter: composite)
+  semantic_reference/         # OPTIONAL — reference-geometry maps (adapter: reference)
 ```
 
-`semantic_class` wins for Replica; `semantic_instance` is the SAM2 target. A
-scene may have neither: WorldSplat-Prune runs then fail to build a store, and metrics fall
+`semantic_class` wins for Replica; `semantic_instance` is the SAM2 target.
+`semantic_composite` holds the front-end maps — a composite `(class, instance)` id
+or, on the **primary GauU path**, a **class-only** id (`class_id * 10000 + 1`). A
+scene may have none: WorldSplat-Prune then fail to build a store, and metrics fall
 back to global PSNR/SSIM/LPIPS only (boundary/interior columns blank).
 
 > **PINHOLE is mandatory.** `scene/dataset_readers.py` asserts a
 > `PINHOLE`/`SIMPLE_PINHOLE` camera, and the rasterizer assumes an undistorted
-> pinhole. SfM that leaves radial distortion must be undistorted (see §3).
+> pinhole. SfM that leaves radial distortion must be undistorted (see §4).
 
-## 3. Preparing `garden` / `bicycle` (Mip-NeRF 360, no GT segmentation)
+## 3. Preparing the primary benchmark — GauU-Scene + UAVid
+
+The primary path is a **frozen, pre-trained CityGaussianV2** asset on a GauU
+scene, with **class-only** labels from a UAVid-trained SegFormer segmenter. We do
+**not** train 3DGS.
+
+### 3.1 GauU-Scene → Inria model dir
+
+GauU data (COLMAP poses + images + aligned LiDAR) comes from the official site
+(license: sign + email) or the CityGaussianV2 processed release. The pre-trained
+checkpoint (HF `TeslaYang123/CityGaussianV2`, e.g. `UPPER_CAMPUS.zip`) is a
+**gs-lightning** checkpoint, not an Inria PLY, so convert it into the model-dir
+layout the operator/eval expect:
+
+```
+<DATASET_ROOT>/gauu/<scene>/
+  images/                       # GauU RGB (downsampled, factor ~3.4)
+  sparse/0/                     # COLMAP (cameras.bin/images.bin/points3D.bin), PINHOLE
+  point_cloud/iteration_<N>/point_cloud.ply
+  cameras.json                  # from the loader, --eval (llffhold=8) split
+  input.ply
+  cfg_args
+  lidar/reference.ply           # aligned LiDAR point cloud (geometric GT / prior)
+```
+
+Steps (mirrors the TUM2TWIN `ckpt2ply` export):
+
+1. **Downsample** images: `python utils/image_downsample.py <scene>/images --factor 3.4175`.
+2. **Checkpoint → PLY**: the CityGaussianV2 `ckpt2ply` utility writes
+   `point_cloud/iteration_<N>/point_cloud.ply` (Inria layout).
+3. **cameras.json + input.ply**: from the repo's COLMAP loader
+   (`scene.dataset_readers.sceneLoadTypeCallbacks["Colmap"](..., eval=True)`, as in
+   the TUM2TWIN notebook).
+4. **cfg_args**: an eval-able Namespace (`sh_degree`, `source_path` = the GauU
+   scene, `images="images"`, `eval=True`, …).
+5. **LiDAR**: keep `lidar/reference.ply` for the geometry-edge term (spec §4.1) and the
+   LiDAR-geometric metrics.
+
+> **PINHOLE.** GauU ships COLMAP; ensure the camera model is PINHOLE (drone imagery
+> is rectified — no radial distortion). Otherwise undistort via `convert.py`.
+
+> **Code.** `worldsplat_prune.prep.ingest_gauu` (torch-free; unit-tested in
+> `tests/test_ingest_gauu.py`) assembles the model dir — downsample, PLY copy,
+> `cameras.json`/`input.ply`/`cfg_args`, LiDAR. Drive it end-to-end from
+> `Ingest_GauU.ipynb`:
+>
+> ```bash
+> python -m worldsplat_prune.prep.ingest_gauu \
+>     --scene_dir "$DATASET_ROOT/gauu/upper_campus" \
+>     --model_dir "$HOME_DIR/output/gauu_upper_campus" \
+>     --src_point_cloud /path/to/ckpt2ply/point_cloud \
+>     --lidar "$DATASET_ROOT/gauu/upper_campus/lidar/reference.ply"
+> ```
+
+### 3.2 UAVid SegFormer → class-only composite maps
+
+Train a SegFormer semantic segmenter on **UAVid** (8 classes: building, road, tree,
+low vegetation, static car, moving car, human, clutter), adapt to GauU, then infer:
+
+```
+UAVid (GT) ─► train SegFormer (mmsegmentation)
+           ─► fine-tune on pseudo-labelled GauU   (self-training, [D31])
+           ─► infer on GauU images ─► per-view class map (1..8, 0 = void)
+           ─► write <DATASET_ROOT>/gauu/<scene>/semantic_composite/<stem>.npy
+              as a class-only composite id  class_id * 10000 + 1
+```
+
+Then run the harness with `--label_adapter composite` unchanged (class-only).
+
+- **Toolchain.** mmsegmentation/MMCV pinned to the torch/CUDA version.
+- **Scale gap.** UAVid ~50 m vs GauU ~120–150 m; train with scale augmentation.
+- **Adaptation [D31].** Pseudo-label GauU with the UAVid model, filter by
+  cross-view / 3D consistency (lift class votes to COLMAP points → majority →
+  reproject), fine-tune, re-infer. Keep a small **hand-labelled held-out** GauU set
+  for the honest transfer number (not used for adaptation).
+- **No instance machinery** — class-only ⇒ `instance = 1`.
+
+> **Code.** `worldsplat_prune.prep.train_uavid_segformer` (mmseg config, training,
+> and the [D31] pseudo-label filter `filter_pseudo_labels`) plus
+> `worldsplat_prune.frontend.segformer` (inference → class-only composite writer;
+> pure parts unit-tested in `tests/test_frontend_segformer.py`). Drive both from
+> `Train_UAVid_SegFormer.ipynb`:
+>
+> ```bash
+> # infer -> semantic_composite/<stem>.npy (class*10000+1)
+> python -m worldsplat_prune.frontend.segformer \
+>     --dataset_dir "$DATASET_ROOT/gauu/upper_campus" \
+>     --config work_dirs/uavid_segformer/uavid_segformer.py \
+>     --checkpoint work_dirs/uavid_segformer/iter_40000.pth --device cuda
+> ```
+
+### 3.3 Tiling (each scene ~1 km²)
+
+If a scene does not fit in one pass, split into a **fixed grid of tiles** (fixed
+across arms), prune per tile, reassemble, and report per-tile + aggregate with a
+seam-continuity check (spec [D22]). Default: untiled when it fits.
+
+### 3.4 Verify alignment
+
+```bash
+python -m worldsplat_prune.verify_alignment \
+    --dataset_dir "$DATASET_ROOT/gauu/upper_campus" --adapter composite
+```
+
+Overlays class boundaries on the RGB frames; check the predicted classes trace
+real structure before trusting any pruning result.
+
+## 4. Preparing `garden` / `bicycle` (Mip-NeRF 360, no GT segmentation)
 
 End-to-end via `Prepare_Datasets.ipynb`; the two scripts it calls are:
 
-### 3.1 SfM with HLOC → 3DGS-ready COLMAP
+### 4.1 SfM with HLOC → 3DGS-ready COLMAP
 
 ```bash
 python -m worldsplat_prune.prep.hloc_sfm \
@@ -55,9 +182,9 @@ then **undistorts** (COLMAP `image_undistorter`, exactly what the repo's
 `convert.py` does) into `<out>/images` + `<out>/sparse/0` with a PINHOLE camera.
 If your frames are already rectified, add `--camera_model PINHOLE --no_undistort`.
 
-### 3.2 SAM2 instance pseudo-labels
+### 4.2 SAM2 instance pseudo-labels
 
-SAM2 is **class-agnostic**, so ids are *instances*, not classes — see §4.
+SAM2 is **class-agnostic**, so ids are *instances*, not classes — see §5.
 
 ```bash
 python -m worldsplat_prune.segment_sam2 \
@@ -73,7 +200,7 @@ tiny masks are dropped, and uncovered pixels are nearest-filled so they do not
 masquerade as boundaries. More masks/frame → pass a smaller `--min_area`; too
 slow → `--resize_long_side 1024`.
 
-### 3.3 Verify alignment
+### 4.3 Verify alignment
 
 ```bash
 python -m worldsplat_prune.verify_alignment \
@@ -83,7 +210,7 @@ python -m worldsplat_prune.verify_alignment \
 Overlays segment boundaries (red) on the RGB frames under `worldsplat_align_check/`;
 check that the edges trace real object/region boundaries before training.
 
-### 3.4 Consistent instances (minimal fusion)
+### 4.4 Consistent instances (minimal fusion)
 
 Raw SAM2 ids restart every frame, so the same object gets different ids per view.
 The post-hoc vote pass transfers one instance id per Gaussian and needs a
@@ -130,7 +257,7 @@ rasterises those into the same per-view `semantic_instance/` interface, so the
 4-way comparison (no-fusion / minimal fusion / MaskClustering / SAMPro3D) all land
 in the identical WorldSplat-Prune input format.
 
-### 3.5 Instance-segmentation metric comparison (only with a grounding dataset)
+### 4.5 Instance-segmentation metric comparison (only with a grounding dataset)
 
 The Mip-NeRF 360 scenes have **no ground-truth instances**, so the fusion cannot
 be ranked against GT there. When a scene *with* GT per-view instance maps is
@@ -171,7 +298,7 @@ points is a proxy for true 3D GT. It is consistent across all methods and is the
 standard substrate for zero-shot 3D-instance evaluation when only 2D GT exists,
 but absolute numbers should be read as comparative, not as a leaderboard.
 
-### 3.6 Per-class fusion → composite maps (prompt-driven front-end)
+### 4.6 Per-class fusion → composite maps (prompt-driven front-end)
 
 The prompt-driven front-end (§2.2) labels **per class**: one per-frame instance-map
 directory per phrase (SAM2 box-prompted). Fusing each class independently keeps
@@ -194,7 +321,7 @@ fused maps. Point the harness at the composite maps:
 --label_adapter composite        # alias: grounded_sam2
 ```
 
-### 3.7 Prompt-driven front-end (Grounded-SAM-2)
+### 4.7 Prompt-driven front-end (Grounded-SAM-2)
 
 For a scene whose labels come from the open-vocabulary front-end (§2.2) rather
 than SAM2 AMG, seed a phrase list, then detect → box-prompt SAM2 → per-class fuse
@@ -218,7 +345,7 @@ stops before SAM2), and the intermediates (`detections.json`,
 inspection. Detector and masking have their own CLIs
 (`worldsplat_prune.frontend.grounding`, `worldsplat_prune.frontend.sam2_box`).
 **Validate the predicted classes against Replica GT before trusting any pruning
-result** (risk §9):
+result** (spec §8):
 
 ```bash
 python -m worldsplat_prune.prep.eval_instances --dataset_dir <replica_scene> \
@@ -230,7 +357,7 @@ python -m worldsplat_prune.prep.eval_instances --dataset_dir <replica_scene> \
 chosen slice of a composite map (instance AP on the instance half, class accuracy
 against class GT).
 
-## 4. Label-adapter contract (why instance-only is enough)
+## 5. Label-adapter contract (why instance-only is enough)
 
 Every adapter produces the canonical per-view map `L_v : int32 [H,W]`, `0 == void`;
 the rest of WorldSplat-Prune never knows the source. See `docs/worldsplat_prune_spec.md` §2.
@@ -243,7 +370,7 @@ the rest of WorldSplat-Prune never knows the source. See `docs/worldsplat_prune_
   cross-view instance identity (the vote pass, target protection) needs the fused
   maps from `worldsplat_prune.prep.fuse_instances`.
 - **Composite** (`composite` / `grounded_sam2`): the front-end's per-object,
-  class-tagged maps — `id = class_id * 10000 + instance_id` (§3.6). Stored as
+  class-tagged maps — `id = class_id * 10000 + instance_id` (§4.6). Stored as
   int32 `.npy` (composite ids exceed the 16-bit PNG range); the adapter also reads
   integer image maps.
 
@@ -251,7 +378,7 @@ Related flags: `--label_adapter {replica,sam2,instance_dir,composite,grounded_sa
 `--label_dir <dir>` (override the label directory),
 `--min_seg_area N` (drop segments smaller than N px).
 
-## 5. Running
+## 6. Running
 
 ```bash
 # one dataset family
@@ -266,10 +393,10 @@ All arms share the `--eval` (llffhold=8) split and 30k iterations, so rows are
 comparable across datasets. **Caveat:** seed variance is ±0.1–0.2 dB PSNR
 (see `docs/worldsplat_prune_spec.md` §3) — repeat before claiming a per-dataset delta.
 
-## 6. Caveats / risks
+## 7. Caveats / risks
 
 - **Label noise.** SAM2 masks are not GT; a single bad frame pollutes that
-  view's band/interior metrics. Spot-check with §3.3, and consider
+  view's band/interior metrics. Spot-check with §4.3, and consider
   `--min_seg_area` to suppress speckle.
 - **Instance inconsistency across views.** Per-view ids are fine for class-level
   use, but cross-view instance identity needs the fused maps

@@ -1,23 +1,24 @@
-# WorldSplat-Prune — Design Spec (DRAFT)
+# WorldSplat-Prune — Design Spec
 
-### Post-reconstruction, semantic-aware Gaussian pruning for budget-controllable Level-of-Detail in urban digital twins
+### Post-reconstruction, semantic-aware Gaussian pruning for budget-controllable Level-of-Detail in large-scale urban scenes
 
 > **Project:** WorldSplat-Prune (Python package `worldsplat_prune`, renamed from `sgdc/`)
-> **Status:** operator design complete (D1–D18); domain framing extended for
-> **urban digital twins (UDTs)** (D19–D24); implementation pending.**
+> **Status:** operator design complete (D1–D18); benchmark re-scoped to
+> **GauU-Scene + UAVid** (D25–D32); implementation in progress (§9.3).
 > This document captures the agreed design in full. The operator (D1–D18) is
-> domain-agnostic and unchanged; the **domain framing moved from embodied AI to
-> urban LoD** — the objective (§1), label source (§2.3), evaluation protocol
-> (§6), risks (§8) and decisions (§7) are updated accordingly. The outstanding
-> actions are the migration/cleanup (§9), the TUM2TWIN **reference-geometry
-> adapter** (§2.3, §9.3), and the **UDT task metrics** (§6). The pruning operator
-> (§4–5) is implemented (§9.3).
+> domain-agnostic and unchanged. The **benchmark moved from TUM2TWIN to
+> GauU-Scene** — a *real*, drone-captured, large-scale urban 3DGS dataset with
+> pre-trained CityGaussianV2 models — with **UAVid** supplying per-pixel classes
+> via a **SegFormer** semantic segmenter (class-only). The prior
+> urban-digital-twin framing (D19–D24, TUM2TWIN reference geometry) is
+> **superseded but retained** below for context; **C2/C4/C5/C6 are now optional**
+> (§1.2). The outstanding actions are dataset ingestion / labelling (§2, §9.3)
+> and the **semantic budget** (§4.3/§5, the #2 contribution).
 >
-> **Branch:** `main` (renamed for the new project)
-> **Intended fate:** this branch becomes a new project that **reuses** the
-> semantic-labelling, dataset-prep and evaluation machinery already here, and —
-> once the pipeline is finalized — **strips the unrelated SGDC density-control
-> code** and replaces the SGDC design docs. See §9.
+> **Branch:** `main`
+> **Intended fate:** a project that **reuses** the semantic-labelling,
+> dataset-prep and evaluation machinery already here; the unrelated SGDC
+> density-control code is stripped (§9).
 
 ---
 
@@ -26,18 +27,21 @@
 Given an **already trained** 3DGS model (a PLY; we do **not** re-run
 reconstruction from scratch), remove Gaussians to meet a **target render
 budget** while preserving the scene's **semantic structure**, so the reduced
-asset is a usable, budget-controllable **Level-of-Detail (LoD)** product for an
-**urban digital twin (UDT)** — where downstream tasks (LoD3 building
-reconstruction, point-cloud semantic segmentation, roof/solar-potential
-analysis) consume the asset for *semantic* and *geometric* reasoning, not just
-for a human viewer.
+asset is a usable, budget-controllable **Level-of-Detail (LoD)** product for a
+large-scale **urban scene** — where downstream consumers reason about the asset
+*semantically* and *geometrically*, not just visually.
 
-The target domain is **urban scenes** — captured terrestrial, mobile and aerial,
-and very large (tens of millions of Gaussians). The benchmark is **TUM2TWIN**
-(§6): a georeferenced, multitemporal, multimodal UDT dataset with LoD1/2/3
-building models, terrestrial/mobile/aerial laser scanning, imagery and ALS
-semantic classes. The operator is **post-reconstruction and training-free**: it
-operates on any frozen PLY produced by any pipeline — precisely the regime the
+The target domain is **large-scale urban scenes**, captured by drone and very
+large (millions to tens of millions of Gaussians). The benchmark is
+**GauU-Scene** (§6): six *real*, drone-captured (DJI Matrice 300 + Zenmuse L1
+LiDAR), oblique urban scenes totalling ~6.7 km², shipped as COLMAP (poses +
+sparse + images) with an aligned LiDAR point cloud, and with **pre-trained
+CityGaussianV2 3DGS models** (we prune these; we do **not** train). Per-pixel
+**classes** come from **UAVid** (real oblique-drone urban, 8 classes) via a
+**SegFormer** semantic segmenter — *class-only* labels (no instances). The prior
+TUM2TWIN / urban-digital-twin framing is retained as context (D19–D24) but is no
+longer the benchmark. The operator is **post-reconstruction and training-free**:
+it operates on any frozen PLY produced by any pipeline — precisely the regime the
 urban-LoD literature has *not* addressed (§1.1).
 
 The claim to test is narrow and falsifiable:
@@ -46,12 +50,13 @@ The claim to test is narrow and falsifiable:
 > and a **size-matched random** control at the same Gaussian count — on
 > reconstruction quality overall and on the **semantic-boundary band**
 > specifically — where the band is the set of **urban class boundaries**
-> (building/sky, building/vegetation, road/sidewalk, …), and the payoff is a
-> **downstream UDT task**, not a viewer.
+> (building/vegetation, building/road, roof/ground, …); **and** a
+> **class-conditioned budget** (the *semantic budget*) spends the quota
+> differently per class than a uniform one.
 
 If it does not, the honest result is negative.
 
-### 1.1 Framing: training-free, semantics-faithful LoD for urban digital twins
+### 1.1 Framing: training-free, semantics-faithful LoD for large-scale urban scenes
 
 Urban 3DGS research has concentrated on **in-training** solutions — divide-and-
 conquer training and progressive LoD (CityGaussian, VastGaussian, Hier-3DGS,
@@ -63,10 +68,10 @@ contribution/sensitivity compression (MaskGaussian, ParetoGS). Semantic
 
 The object of study is therefore reframed:
 
-> **Given a frozen urban 3DGS digital twin, produce a family of
+> **Given a frozen large-scale urban 3DGS model, produce a family of
 > reduced-complexity assets that preserve the class boundaries, rooflines and
-> thin structures that UDT downstream tasks depend on — *without retraining* —
-> where geometry-only pruning degrades exactly those structures.**
+> thin structures downstream tasks depend on — *without retraining* — where
+> geometry-only pruning degrades exactly those structures.**
 
 The domain's own pain points are the motivation: the ISPRS 2025 evaluation of
 3DGS for urban reconstruction reports that large urban scenes require tens of
@@ -74,19 +79,22 @@ millions of Gaussians, that occluded/boundary regions give unstable geometry and
 high metric variance, and that deployment demands compression/LoD. This operator
 targets that regime directly (§6).
 
-### 1.2 Contributions to claim (pick 3–4; do not claim all)
+### 1.2 Contributions to claim (pick 2–3; do not claim all)
 
-| # | Contribution | Differentiator |
-|---|---|---|
-| **C1** | **Training-free, semantic-boundary-preserving pruning operator** (band protect + bounded purity confidence), with **class-conditioned δ** and a **geometry-edge term** (both implemented) | post-hoc ≠ in-training density control; semantic ≠ pure photometric/contribution pruning |
-| **C2** | **Reference-geometry-anchored labeling** — the twin's **LoD models / LiDAR / ALS semantics** as the 3D semantic prior, not noisy per-view 2D maps (implemented: `tum2twin`/`reference` adapter + `label_from_reference` driver) | uses DT reference data absent from other pruning work; removes the 2D-label-noise confound |
-| **C3** | **Budget-controllable "semantic LoD" family** — one frozen asset → discrete budgets (0.25/0.5/0.75) for streaming, with better boundary retention than baselines (export artifact implemented; class-conditioned budgets pending) | LoD is *semantically* defined in DTs (LoD1→3 = building detail); the band+class protection maps onto it |
-| **C4** | **Task-aligned evaluation** — LoD-edge preservation, semantic-segmentation consistency, roof/solar-area error, LoD3 reconstruction, all at matched budget | replaces the old "no task metric" gap (§8) with the domain's own downstream tasks |
-| **C5** | **Temporal consistency across UDT updates** — re-pruning stays consistent across multitemporal captures | only possible because the benchmark is multitemporal; hard to copy |
-| **C6** | **Asset/landmark protection** (mode (b)) as a UDT control — preserve a chosen building/class/instance | application-motivated, cheap, evaluation-friendly |
+The **core** is now **C1 + C3** — the operator and the *semantic budget*.
+**C2/C4/C5/C6 are optional** and retained only if the corresponding data exists.
 
-The sharpest defensible set is **C1 + C2 + C4**; **C5** (temporal) is the hardest
-to copy. See §8 for the novelty risks that must be stated explicitly.
+| # | Contribution | Status | Differentiator |
+|---|---|---|---|
+| **C1** | **Training-free, semantic-boundary-preserving pruning operator** — band absolute-protect + bounded purity confidence + class-conditioned δ + a reference **geometry-edge term** | **primary** | post-hoc ≠ in-training density control; semantic ≠ pure photometric/contribution pruning |
+| **C3** | **Semantic budget / budget-controllable LoD family** — one frozen asset → discrete budgets, with a **class-conditioned budget** (protect buildings, thin ground/vegetation) | **primary** | LoD is *semantically* defined (class quotas), not just a uniform keep-fraction |
+| **C2** | **Reference-geometry-anchored labeling** — the scene's LiDAR as a 3D **geometric** prior | optional | GauU LiDAR is *unclassified*; classes come from UAVid, so C2 reduces to a geometric (not semantic) prior |
+| **C4** | **Task-aligned evaluation** — LiDAR-geometry / surface / LoD-edge at matched budget | optional | replaces image-only metrics with a geometric readout |
+| **C5** | **Temporal consistency** across captures | dropped | neither GauU nor UAVid is multitemporal |
+| **C6** | **Class/landmark protection** (mode (b)) as a control | optional | class-level protection (protect all buildings) maps onto the semantic budget |
+
+The sharpest defensible set is **C1 + C3**. See §8 for the novelty risks that
+must be stated explicitly.
 
 ### 1.3 Why this replaces the SGDC density-control line
 
@@ -109,12 +117,12 @@ a new research direction, not a continuation of SGDC.
 
 | Item | Value |
 |---|---|
-| **Domain** | **urban digital twins** (TUM2TWIN, §6) — terrestrial/mobile/aerial, multitemporal, very large |
-| Input | a trained model dir (`point_cloud/iteration_<N>/point_cloud.ply`) |
-| Trains anything | **No** |
-| Reuses | `sgdc.datasets` label adapters, `sgdc.semantic_store.SemanticStore`, `sgdc.budget` allocator, `eval_sgdc.py` metric path |
-| New | a post-hoc **class-vote pass** (§3), a **candidate/selection** operator (§4–5), and a **reference-geometry label adapter** (§2.3) |
-| Evaluation | the same `eval_sgdc.py` / `experiments.metrics` code path as every other row, extended with **UDT task metrics** (§6) |
+| **Domain** | **large-scale urban scenes** (GauU-Scene, §6) — real, drone-captured, oblique, very large |
+| Input | a trained/frozen 3DGS model dir (`point_cloud/iteration_<N>/point_cloud.ply`) |
+| Trains anything | **No** on the operator path. The *segmenter* is trained offline on UAVid (§2.2) |
+| Reuses | `worldsplat_prune` label adapters, `semantic_store.SemanticStore`, `budget.allocate`, `eval_worldsplat.py` metric path |
+| New | a post-hoc **class-vote pass** (§3), the **candidate/selection** operator (§4–5), the **semantic budget** (§5), and a **SegFormer class-only label front-end** (§2.2) |
+| Evaluation | the same `eval_worldsplat.py` / `experiments.metrics` code path as every other row, extended with **LiDAR-geometric metrics** (§6) |
 
 Gaussians are never labelled from a 3D-fused point cloud. The 3D instance fusion
 (`sgdc/prep/fuse_instances.py`) operates on **COLMAP points** and exists only to
@@ -123,30 +131,70 @@ per-view 2D maps re-projected onto the (final) Gaussian centres.
 
 ### 2.1 Label-source front-end
 
-The operator consumes `L_v`/`seg` and is agnostic to how they were produced. The
-codebase produces only two label sources today and neither is an RGB→class
-classifier:
+The operator consumes `L_v`/`seg` and is agnostic to how they were produced.
+Under the **GauU-Scene benchmark the primary route is a real-image semantic
+segmenter**:
 
-- **SAM2** (`sgdc/segment_sam2.py`, adapter `sam2`/`instance_dir`) — class-agnostic
-  instance ids; made cross-view consistent by `sgdc/prep/fuse_instances.py`.
-- **Replica GT** (adapter `replica`) — ground-truth **class** labels read from
-  disk, not generated from RGB.
+- **SegFormer on UAVid** (§2.2) — a **class-only** semantic segmenter trained on
+  the real, oblique-drone **UAVid** dataset (8 urban classes), run over the GauU
+  images to produce per-view class maps. This is the chosen label source.
+  *Implemented:* `worldsplat_prune.prep.train_uavid_segformer` (train + [D31]
+  pseudo-label adaptation) → `worldsplat_prune.frontend.segformer` (inference →
+  class-only composite writer); GauU ingestion by
+  `worldsplat_prune.prep.ingest_gauu` (see `docs/datasets.md` §3.1–3.2).
 
-For the **urban framing the primary route is different**: the twin's own
-**reference geometry** — LoD building models, laser-scanning point clouds and
-ALS semantic classes — supplies a 3D semantic prior directly, with no RGB
-classifier and no per-view 2D pseudo-labels. It is specified in **§2.3**, and it
-**removes the "things-only" coverage weakness** (§8) that afflicts image-based
-detection on stuff-heavy urban scenes. The prompt-driven 2D front-end (§2.2) is
-retained only as the **fallback for scenes without reference data**, and as the
-`2D vs 3D reference labels` ablation.
+Retained alternates (not on the primary path):
 
-### 2.2 Class front-end — prompt-driven, multi-class (fallback / ablation)
+- **Grounded-SAM-2** (`frontend/`, adapter `composite`) — prompt-driven
+  per-object, class-tagged maps (fallback/ablation; §2.2.1).
+- **SAM2** (`segment_sam2.py`, adapter `sam2`/`instance_dir`) — class-agnostic
+  instance ids; made cross-view consistent by `prep/fuse_instances.py`.
+- **Replica GT** (adapter `replica`) — ground-truth **class** labels from disk.
+- **Reference geometry** (`datasets/tum2twin.py`, adapter `reference`) — the
+  TUM2TWIN route (§2.3), now optional context.
 
-> **Status under the urban framing.** This route is **no longer the primary
-> label source**; §2.3 (reference geometry) is. Keep it as the **fallback** for
-> scenes without LoD/LiDAR, and as the `2D vs 3D reference labels` ablation.
-> D14–D17 remain valid *for this route only*.
+Because the chosen route is **class-only**, labels are encoded as a class-only
+composite id (§2.2); **no instance machinery is required** on the primary path.
+
+### 2.2 Class front-end — SegFormer on UAVid (chosen route)
+
+**Decision [D26].** Per-view classes come from a **SegFormer** semantic
+segmenter trained on **UAVid** — a *real*, oblique (~45°) drone urban dataset
+with 8 classes (building, road, tree, low vegetation, static car, moving car,
+human, clutter). It is the **viewpoint-matched** semantic partner for GauU (both
+oblique drone, urban).
+
+```
+UAVid ─► SegFormer (8-class semantic) ─► per-view class map L_v (ids 1..8)
+      └─► class-only composite id = class_id * STRIDE + 1        (0 == void)
+```
+
+- **Class-only [D27].** The route produces **no instances**; the canonical map
+  is a class-only composite (`instance = 1`). This keeps the whole downstream
+  path unchanged — the operator recovers the class as `class_of = seg // stride`
+  (§4.1) — and is exactly what a *class budget* needs. Instance targeting
+  (mode (b)) degenerates to **class-level protection** ([D21], §4.3).
+- **No new adapter.** Segmenter inference writes `semantic_composite/<stem>.npy`
+  directly (`class_id * 10000 + 1`); the harness runs with
+  `--label_adapter composite` unchanged.
+- **Architecture [D26].** SegFormer (MiT) via mmsegmentation — the proven
+  architecture on UAVid/Potsdam/LoveDA — rather than the newer Ultralytics
+  semantic task. Toolchain note: mmsegmentation/MMCV must be pinned to the
+  torch/CUDA version.
+- **Target adaptation [D31].** UAVid is oblique-drone but flown at ~50 m with
+  large pixels; GauU is ~120–150 m with small pixels — a **scale gap** on top of
+  the usual domain gap. The segmenter is (i) trained on UAVid with scale
+  augmentation, then (ii) **fine-tuned on pseudo-labelled GauU** (self-training),
+  and a **small hand-labelled held-out GauU set** supplies the honest transfer
+  number.
+- **Dead classes.** UAVid's *moving car* and *human* are near-empty on static
+  GauU; they self-neutralize under relative-weight allocation (§5).
+
+#### 2.2.1 Grounded-SAM-2 — prompt-driven, multi-class (fallback / ablation)
+
+> **Status.** This route is **not** the primary label source; §2.2 (SegFormer on
+> UAVid) is. Keep it as the **fallback** for scenes without a trained segmenter,
+> and as an ablation. D14–D17 remain valid *for this route only*.
 
 **Decision [D14]:** the class map is produced **prompt-driven / open-vocabulary** —
 **no fixed taxonomy**; classes are text phrases. This is the "multi-class, no
@@ -196,7 +244,13 @@ Reused vs new: reuses `sgdc/segment_sam2.py` (SAM2 weights + composition),
 a GroundingDINO wrapper, an SAM2 box-prompted labeler, and a captioner→phrase-list
 tool.
 
-### 2.3 Reference-geometry front-end — urban LoD/LiDAR (chosen route)
+### 2.3 Reference-geometry front-end — urban LoD/LiDAR (optional / context)
+
+> **Status.** Superseded as the primary route by §2.2 (SegFormer on UAVid). Under
+> the GauU benchmark the scene's **LiDAR is unclassified**, so reference geometry
+> can supply a **geometric** prior (surface, edges, occlusion) but **not class
+> labels**; it is retained for the geometry-edge term and LiDAR-geometric metrics
+> (§6) and for the TUM2TWIN context.
 
 **Decision [D19]:** in urban scenes the per-view label map `L_v` is derived from
 the twin's **reference geometry**, not from RGB:
@@ -421,7 +475,7 @@ Gaussian and records the table in the plan `meta`/`report`; the driver exposes
 passes it through. When unset the scalar `--band` (default 0.04) is used
 unchanged, so the single [D1] `δ = 4 px` remains the default and existing runs
 are bitwise unaffected. The **geometry-edge term is implemented**: from a
-per-view depth map (`LabelAdapter.load_depth`, TUM2TWIN GT or rendered depth) a
+per-view depth map (`LabelAdapter.load_depth`, GauU LiDAR or rendered depth) a
 depth-discontinuity mask + distance transform `dt_geom` gives a second boundary
 distance ([`semantic_utils.geometry_distance_transform`]); the vote combines it as
 `boundary_dist = min(d_class, d_geom) / dt_norm` **before** the operator (so
@@ -555,13 +609,25 @@ segmenter disagrees (protect). Disambiguation is by `d`: low `ρ` **far** from a
 edge ⇒ artifact; low `ρ` **near** an edge ⇒ structure (already protected by the
 band). This mirrors SGDC's Component-D band exclusion (`:376`), inverted.
 
-### 5.2 Selection — [D4] global budget
+### 5.2 Selection — global [D4] and the **semantic budget** [D29]
 
-Allocate the quota **scene-globally** (top-`K` by score). Decision [D4]: global
-is the primary allocation; **per-segment** allocation is a documented ablation
-only. Consequence: with global allocation the semantic content lives in (i) the
-absolute band protect and (ii) the score's confidence term — not in *where the
-quota goes*.
+Two allocation modes:
+
+- **`global` [D4, default]** — allocate the quota scene-globally (top-`K` by
+  score). The semantic content then lives in (i) the absolute band protect and
+  (ii) the score's confidence term — not in *where the quota goes*.
+- **`per_class` [D29] — the semantic budget (#2 contribution, C3).** Group the
+  contested Gaussians by `class_of(seg)` and weigh each class by a `class_keep`
+  table (e.g. `{building: 1.0, tree: 0.6, low vegetation: 0.5, road: 0.5,
+  static car: 0.8, clutter: 0.2}`); `budget.allocate` (largest-remainder) turns
+  the weights into per-class quotas, and the lowest-scoring Gaussians *within
+  each class* are deleted to hit them, reconciled to the global `n_target`
+  (classes with too few alive spill to others). This is what makes the exported
+  LODs **semantically** defined (protect buildings, thin ground/vegetation) —
+  the UDT natural control ([D21]).
+
+`global` stays the **default** (D4 unchanged); `per_class` is opt-in. Both
+produce the same keep-mask/report interface and the same count contract (§5.3).
 
 **The control.** With a global budget, `global` is no longer a distinct control.
 The real control is **global + geometry-only score** (no band protect, no `ρ`
@@ -571,13 +637,14 @@ term). The control matrix:
 |---|---|---|---|
 | control | geometry (`α·Πs`) | off | global |
 | candidate | geometry × confidence | on | global |
+| **semantic budget** | geometry × confidence | on | **per_class** |
 | ablation | geometry × confidence | off | global |
 | ablation | geometry × confidence | on | per-segment |
 | structure bar | geometry | off | random |
 
-**Mode (b) — target-instance protection (§4.3)** composes with *any* row above
-(it only adds members to the protect set); its control is the same row with the
-target **not** protected, judged by the per-object readout, not the scene mean.
+**Mode (b) — class-level protection (§4.3)** composes with *any* row above (it
+only adds members to the protect set); its control is the same row with the
+class **not** protected, judged by the per-class readout, not the scene mean.
 
 ### 5.3 Count contract
 
@@ -592,51 +659,48 @@ budget (unreachable); above the ceiling, dead removal overshoots
 
 ## 6. Evaluation protocol
 
-- **Dataset: TUM2TWIN** (urban, §2.3). The benchmark is multimodal
-  (terrestrial/mobile/aerial images + LiDAR + LoD1/2/3 models + ALS semantics)
-  and **multitemporal**. Reference geometry supplies labels (§2.3) and, through
-  the LoD models, **geometric GT** for the task metrics below.
-- **Tiling [D22].** TUM2TWIN's ~100,000 m² far exceeds a single 24 GB GPU, so a
-  scene is processed as **tiles/subscenes** (BlockGaussian-style): prune per
-  tile, reassemble, report per-tile and aggregate. Tiling is fixed across arms.
-- **Models in:** trained PLYs from this repo (the base 3DGS trainer, **or** an
-  external urban method's PLY — the operator is training-free, §1). The same
-  `--eval` (llffhold=8) split is used for all rows.
-- **View set:** **train-only [D10]** — the vote pass sees only
-  `getTrainCameras()`, so no label or pruning decision leaks into the test split.
+- **Dataset: GauU-Scene** (§2) — six *real*, drone-captured oblique urban scenes
+  (~6.7 km² total; COLMAP poses + images + an aligned LiDAR point cloud), with
+  **pre-trained CityGaussianV2 3DGS models** for `UPPER_CAMPUS`, `SMBU`, `LFLS`.
+  The operator is training-free (§1): we prune these frozen assets.
+- **Labels: UAVid + SegFormer** (§2.2) — per-view **class-only** maps from a
+  SegFormer segmenter trained on UAVid (8 classes) and adapted to GauU. Because
+  the labels are class-only, the band and budget operate on **class boundaries**.
+- **Tiling [D22].** Each scene is ~1 km² at 5472×3648. Prune per tile/subscene
+  (BlockGaussian-style), reassemble, report per-tile and aggregate with a
+  seam-continuity check. Tiling is **fixed across arms**. Default: untiled if the
+  scene fits; a fixed grid only on OOM.
+- **Models in:** the pre-trained CityGaussianV2 PLYs (converted to the Inria
+  model dir: `point_cloud/iteration_<N>/point_cloud.ply` + `cameras.json` +
+  `cfg_args`), **or** any other frozen PLY — the operator is training-free. The
+  same `--eval` (llffhold=8) split is used for all rows.
+- **View set:** **train-only [D10]** — the vote sees only `getTrainCameras()`, so
+  no label or pruning decision leaks into the test split.
 - **Arms:** the §5.2 control matrix at matched `keep_frac` ∈ {0.25, 0.5, 0.75};
-  n ≥ 3 seeds (urban boundary metric variance is high — ISPRS 2025, §1.1).
+  n ≥ 3 seeds.
 - **LOD-family artifact (C3).** `prune_model.py --export_family --budgets
   0.25,0.5,0.75` runs load + §3 vote **once** and plans each budget on the shared
-  operator, writing one standalone model dir per budget
-  (`lod_<frac>/point_cloud/iteration_<n>/point_cloud.ply` + `cfg_args`) and a
-  deterministic `lod_manifest.json` (per budget: matched count, full
+  operator, writing one standalone model dir per budget (`lod_<frac>/…`) and a
+  deterministic `lod_manifest.json` (per budget: matched count,
   `PrunePlan.report()`, floor/ceiling reachability, kept-class histogram, δ
-  table). Each `lod_<frac>/` is a valid model dir scored by the same metric path
-  — no re-planning. `experiments.runs.build_lod_cmd` builds the command.
+  table). The `per_class` allocation (§5.2) makes the family **semantically**
+  defined. Each `lod_<frac>/` is scored by the same metric path.
+  `experiments.runs.build_lod_cmd` builds the command.
 - **Metrics [D23] — two tiers:**
   - **Rendering (sanity, not headline):** `eval_worldsplat.py` → global
-    PSNR/SSIM/LPIPS, **band** and **interior** PSNR (band = §4.1 urban class
+    PSNR/SSIM/LPIPS, **band** and **interior** PSNR (band = §4.1 class
     boundaries), Gaussian count, render cost.
-  - **UDT task-aligned (headline, C4), at matched budget:**
-    (i) **LoD-edge preservation** — distance error between the pruned asset's
-    implied edges and the LoD model edges;
-    (ii) **semantic-segmentation consistency** — IoU/mIoU of re-rendered labels
-    vs the reference classes;
-    (iii) **roof/solar-area error** — roof area implied by the pruned Gaussians
-    vs the LoD roof area;
-    (iv) **LoD3 reconstruction proxy** — facade/edge completeness.
-    These are the signals the domain actually consumes.
-- **Temporal consistency [D24] (C5).** On the multitemporal subsets, re-prune
-  after a temporal update and measure **kept-set / semantic-LoD stability** across
-  captures (per-budget Jaccard of kept classes). Reported separately.
-- **Baselines:** geometry-only (control), random, and ≥ 1 urban compression/LoD
-  method (a contribution/sensitivity pruner, or CityGaussian / Octree-GS where a
-  retraining baseline is runnable). Position as **retraining vs our
-  training-free** (§1.1, §8).
-- **Diagnostics:** Jaccard/TV between the semantic and geometry-only kept sets —
-  if the partition barely moves the *set*, the arm is inert regardless of score
-  quality (the old pre-run diagnostic `sgdc/headroom` is removed — §9).
+  - **Geometric / task-aligned (headline, C4, optional):** against the GauU
+    **LiDAR** point cloud — surface / Chamfer or a **LoD-edge proxy** distance
+    between the pruned asset and the reference geometry, plus **semantic
+    consistency** (re-rendered class maps vs the reference classes). LiDAR is the
+    geometric GT the domain consumes.
+- **Baselines:** the **unpruned CityGaussianV2 model** (the bar), **PUP**
+  (post-hoc sensitivity pruning), geometry-only (control), random.
+- **Diagnostics:** Jaccard/TV between the semantic-budget and geometry-only kept
+  sets — if the partition barely moves the *set*, the arm is inert regardless of
+  score quality. `kept_class_histogram` (from the LOD manifest) shows the budget
+  shifting mass between classes.
 
 ---
 
@@ -671,27 +735,40 @@ budget (unreachable); above the ceiling, dead removal overshoots
 | D23 | headline metrics are **UDT task-aligned** (LoD-edge preservation, semantic-seg consistency, roof/solar-area, LoD3 proxy), not PSNR | §6 |
 | D24 | **temporal consistency** across multitemporal captures is a first-class, separately reported metric | §6 |
 
+**Benchmark re-scope ([D25]–[D32]) — supersedes [D19]–[D24] where they conflict:**
+
+| id | decision | § |
+|---|---|---|
+| D25 | **Primary benchmark = GauU-Scene** (real drone oblique urban), using **pre-trained CityGaussianV2** checkpoints (`UPPER_CAMPUS` first, then `SMBU`/`LFLS`); TUM2TWIN dropped as the benchmark (retained as context) | §1, §6 |
+| D26 | **Class source = SegFormer trained on UAVid** (real oblique-drone urban, 8 classes), adapted to GauU — chosen over the Ultralytics semantic task for proven UAVid performance | §2.2 |
+| D27 | **Class-only labels** — canonical map is a class-only composite (`instance = 1`); no instance machinery on the primary path; mode (b) degenerates to class-level protection ([D21]) | §2.2 |
+| D28 | **Vote default = `majority`** (supersedes [D8] `first`); class stability matters for a class budget | §3.3 |
+| D29 | **Semantic budget = `allocation="per_class"` + a `class_keep` weight table** — the #2 contribution (C3); `global` remains the default ([D4]) | §5.2 |
+| D30 | **Geometry-edge source = rendered depth** (already plumbed via `edge_tol`); GauU **LiDAR** depth is the optional real-GT source and the geometric metric target | §4.1, §6 |
+| D31 | **Hybrid target labels** — pseudo-labelled GauU for adaptation (self-training) + a small **hand-labelled held-out set** for the honest transfer number | §2.2, §6 |
+| D32 | **Contributions rescoped** — C1 + C3 (semantic budget) primary; C2/C4/C5/C6 optional/dropped | §1.2 |
+
 ### 7.2 Open
 
-**None — structurally.** The operator is complete (D1–D18) and the urban framing
-is settled (D19–D24); the only remaining action is review and promotion (§9).
+**None — structurally.** The operator is complete (D1–D18); the benchmark is
+settled (D25–D32). The remaining actions are dataset **ingestion + labelling**
+(§2.2, §9.3) and wiring the **semantic budget** ([D29]), plus review/promotion.
 
-**Label-source front-end:** the **primary** route is the reference-geometry
-adapter (§2.3, [D19]) — LoD/LiDAR/ALS, new components `datasets/tum2twin.py` +
-`prep/label_from_reference.py`. The prompt-driven Grounded-SAM-2 front-end
-(§2.2) is retained as the **fallback/ablation**, not an unspecified gap.
+**Label-source front-end:** the **primary** route is **SegFormer on UAVid**
+(§2.2). The Grounded-SAM-2 (§2.2.1) and TUM2TWIN reference-geometry (§2.3)
+routes are retained as **fallbacks / ablations**.
 
 **Still to *calibrate* (measurements, not open design questions):** the
-class-conditioned `δ` table and the geometry-edge weight (§4.1), and the exact
-UDT task-metric implementations (§6). All are TUM2TWIN-specific measurements.
+`class_keep` weight table and class-conditioned `δ` table (§5/§4.1), and the
+exact LiDAR-geometric metric implementations (§6).
 
 ### 7.3 Future option (not in the current design)
 
+- **MatrixCity cross-domain arm** — the same CityGaussianV2 release ships
+  `MatrixCity_Aerial`/`MatrixCity_Street` checkpoints, enabling a real-vs-synthetic
+  generality study. Deliberately **deferred** until the GauU row runs end-to-end.
 - **Promote per-segment allocation** from ablation to primary. Deliberately
-  deferred [D4]; the allocator (`sgdc/budget.py: allocate()`) is **retained** (§9,
-  ADAPT) for it. Revisit only if the semantic partition demonstrably moves the
-  budget on the target scene (the old `headroom` diagnostic is removed;
-  re-derive if needed).
+  deferred [D4]; the allocator (`budget.py: allocate()`) is retained for it.
 
 ---
 
@@ -701,43 +778,40 @@ UDT task-metric implementations (§6). All are TUM2TWIN-specific measurements.
    measuring how many pruned Gaussians were near a boundary.
 2. **Void ≠ prunable** — `ν` is a soft prior only, never a hard delete.
 3. **Low purity ≠ prunable** — disambiguate by `d` (band).
-4. **SAM2 ids are per-frame** — the vote assumes cross-view consistency; use
-   fused maps when it matters.
+4. **Class labels are pseudo-labels on target** — the UAVid-trained segmenter is
+   adapted to GauU; its residual error caps any semantic result. Mitigate with
+   cross-view / 3D-consistency filtering and the small hand-labelled held-out set
+   ([D31]); report transfer quality *before* trusting pruning numbers.
 5. **Importance is heuristic** — a semantic win that does not beat
    geometry-only-global is not a semantic win.
-6. **Task-metric fidelity (urban)** — the UDT task metrics themselves (§6) carry
-   assumptions (edge extraction, roof-area estimation, segmentation model);
-   validate each against the LoD/ALS reference before claiming a task win.
-7. **Mode (b) needs consistent instance ids** — a target instance is only
-   meaningful on fused (cross-view) SAM2 ids, and *choosing* the target is a
-   deferred step; on raw per-frame ids the top-1 vote scatters and targeting
-   breaks.
-8. **2D front-end coverage is things-only** — GroundingDINO detects objects, not
-   stuff, so walls/floor/sky stay void. Under the urban framing this is
-   **mitigated by the reference-geometry route** (§2.3), which labels stuff
-   directly; it affects only the 2D fallback/ablation arm.
-9. **2D front-end labeling can be wrong** — captioner phrases may be hallucinated
-   and per-class fusion leans on COLMAP point coverage (sparse objects → dropped
-   to void). Keep **curate phrases + validate classes** for the fallback arm; the
-   urban reference route sidesteps this but introduces its own alignment risk
-   (risk 10).
-10. **Reference-geometry alignment (urban, C2)** — projecting LoD/LiDAR onto
-    Gaussian centres errs where geometry is thin, occluded or unmapped; the
-    distance + normal-agreement tolerance is a knob. Validate class accuracy
-    against held-out ALS labels (§2.3).
-11. **Novelty vs in-training semantic density control** — we must **not** claim
-    "semantic pruning" as new. The moat has to be stated explicitly: **post-hoc /
-    training-free + reference-geometry labels + task-aligned eval** (§1.1). C1
-    without those reads as incremental.
-12. **Novelty vs urban LoD frameworks** (CityGaussian / Hier-3DGS / Octree-GS /
-    CLoD-GS / Urban-GS) — do **not** claim to beat them on NVS. Claim
-    *complementarity* (post-processing any pipeline's frozen asset) and *semantic
-    fidelity per budget*; include one as a baseline.
-13. **Scale / tiling** — TUM2TWIN is ~100,000 m²; pruning per tile can leave
-    seams. Report per-tile and aggregate; check seam continuity (§6, [D22]).
-14. **Boundary metric variance (urban)** — ISPRS 2025 documents high variance at
-    occluded urban boundaries; a single seed is not evidence. n ≥ 3 and report
-    spread (§6).
+6. **Scale gap (UAVid → GauU)** — UAVid ~50 m vs GauU ~120–150 m; objects are much
+   smaller on target. Scale is a first-class augmentation and adaptation is not
+   optional.
+7. **Dead classes** — UAVid *moving car* / *human* are near-empty on static GauU;
+   they self-neutralize under relative-weight allocation but must be reported.
+8. **Class-only limits targeting** — no instances ⇒ no per-object protection;
+   mode (b) is class-level only ([D21]). Acceptable for the semantic budget.
+9. **The semantic budget is opt-in and moves the set only if the partition bites**
+   — check the Jaccard/TV diagnostic; a `class_keep` table that barely moves the
+   kept set is inert.
+10. **Checkpoint ingestion** — the CityGaussianV2 models are gs-lightning
+    checkpoints, not Inria PLYs; conversion (→ PLY + `cameras.json` + `cfg_args`)
+    must be exact or the vote/eval is wrong.
+11. **Novelty vs in-training semantic density control** — do **not** claim
+    "semantic pruning" as new. The moat: **post-hoc / training-free + a *real*
+    class source + a semantic budget**. C1 without those reads as incremental.
+12. **Novelty vs urban LoD/compression frameworks** (CityGaussianV2, Octree-GS,
+    Hier-3DGS, G²ARD-GS, PUP) — do **not** claim to beat them on NVS. Claim
+    *complementarity* (post-processing a frozen CityGaussianV2 asset) and
+    *semantic fidelity per budget*; include CityGaussianV2 (unpruned) and PUP as
+    baselines.
+13. **Scale / tiling** — each scene is ~1 km² and very high-res; pruning per tile
+    can leave seams. Report per-tile and aggregate; check seam continuity
+    (§6, [D22]).
+14. **Boundary metric variance** — urban boundaries are unstable; a single seed is
+    not evidence. n ≥ 3 and report spread (§6).
+15. **mmsegmentation/MMCV toolchain** — MMCV is tightly coupled to the
+    torch/CUDA version; pin it or the segmenter will not build on Colab.
 
 ---
 
@@ -851,9 +925,10 @@ time.
 - `docs/sgdc_report.md` → **replaced** by a companion
   `docs/worldsplat_prune_report.md`;
 - `docs/datasets.md` and `experiments/README.md` → **adapted** (registry, prep
-  and harness carry over; density-control sections removed). **Urban framing:
-  the registry must add `tum2twin`/TUM2TWIN and the reference-geometry adapter,
-  and re-role the Replica / Mip-NeRF 360 entries as fallback/ablation.**
+  and harness carry over; density-control sections removed). **GauU-Scene + UAVid
+  framing: the registry must add `gauu` (pre-trained CityGaussianV2 ingestion,
+  COLMAP/images, LiDAR) and `uavid` (SegFormer class-only segmenter), and re-role
+  the TUM2TWIN / Replica / Mip-NeRF 360 entries as fallback/ablation.**
 - `README.md` → top-level description and links updated to the **urban-LoD**
   framing.
 
@@ -890,8 +965,8 @@ on the §4–5 pruning operator), **N/A** (already satisfied).
 | ADD: captioner → phrase-list tool | Done\* | `frontend/caption.py` (HF default, pluggable); pure helpers tested |
 | ADD: per-class fusion driver | Done | `prep/build_semantic_maps.py` + `fuse_instances_per_class` |
 | ADD: composite `(class, instance)` adapter | Done | `datasets/composite.py` (registered `composite`/`grounded_sam2`); tested (commit `fac2821`) |
-| ADD: reference-geometry adapter `datasets/tum2twin.py` + `prep/label_from_reference.py` (§2.3, [D19]) | Done\* | primary urban label source (LoD/LiDAR/ALS → `L_v`): adapter ids `tum2twin`/`reference`; driver route (a) rasterises reference points to composite maps (`rasterize_composite`), route (b) `assign_reference_labels_3d`; `confusion_summary` validation; CPU-tested end-to-end (`tests/test_tum2twin.py`) |
-| ADD: UDT task metrics — LoD-edge, semantic-seg, roof/solar, LoD3 (§6, [D23]) | Planned | headline urban eval beyond PSNR |
+| ADD: reference-geometry adapter `datasets/tum2twin.py` + `prep/label_from_reference.py` (§2.3, [D19]) | Done\* | **optional** (TUM2TWIN context; now a geometric prior only, §2.3): adapter ids `tum2twin`/`reference`; driver route (a) rasterises reference points to composite maps (`rasterize_composite`), route (b) `assign_reference_labels_3d`; `confusion_summary` validation; CPU-tested end-to-end (`tests/test_tum2twin.py`) |
+| ADD: task metrics — LiDAR surface/Chamfer or LoD-edge proxy (§6, [D30]) | Planned | optional geometric eval beyond PSNR (C4) |
 | Framing: domain pivot to **urban LoD** (§1, §2.3, §6; D19–D24) | Done | objective, framing/contributions, label source, protocol and risks all updated in this document |
 | ADD: label lifting / class-vote pass (§3) | Done\* | `vote.py` (`VoteBundle`, `vote_classes_over_views`): render/project visibility, first/majority vote, depth occlusion + `mask_margin`; CPU-tested (`tests/test_vote.py`) |
 | ADD: pruning operator (§4–5) | Done\* | `prune.py` (`plan_pruning`, `PrunePlan`) + `prune_model.py` driver; pure gates/score/selection CPU-tested (`tests/test_prune.py`), the model path is unverified here |
@@ -902,6 +977,13 @@ on the §4–5 pruning operator), **N/A** (already satisfied).
 | `tests/test_experiments.py` ADAPT | Done | retains the harness tests; prune-manifest tests added (grid, per-arm flags, matched budget) |
 | Doc migration: spec replaced | Done | this document is canonical |
 | Doc migration: `docs/worldsplat_prune_report.md` | Blocked | pending results |
+| **Re-scope: benchmark → GauU-Scene + UAVid** (§1, §2, §6; [D25]–[D32]) | Done | objective, framing/contributions, label source, evaluation, decisions and risks all updated in this document |
+| ADD: GauU-Scene ingestion — pre-trained CityGaussianV2 checkpoint → Inria model dir (PLY + `cameras.json` + `cfg_args`); COLMAP/images; downsample; tiling | Planned | §2, §6, [D25]/[D22] |
+| ADD: UAVid SegFormer class segmenter + inference driver → class-only `semantic_composite/*.npy` (`class*10000+1`) | Planned | §2.2, [D26]/[D27] |
+| ADD: target adaptation — pseudo-labelled GauU (cross-view/3D-consistency filtered) + small hand-labelled held-out set | Planned | §2.2, [D31] |
+| ADD: **semantic budget** — `plan_pruning(allocation="per_class", class_keep=…)` grouping by `class_of` | Planned | §5.2, [D29], C3 (#2 contribution) |
+| ADAPT: `vote` default → `majority` | Planned | §3.3, [D28] |
+| ADD: LiDAR-geometric metrics (surface/Chamfer or LoD-edge proxy) | Planned | §6, [D30], C4 optional |
 
 **Test coverage:** `tests/test_composite.py`, `tests/test_vote.py` and
 `tests/test_prune.py` (new) plus the extended `tests/test_frontend.py` /
@@ -909,14 +991,15 @@ on the §4–5 pruning operator), **N/A** (already satisfied).
 pruning paths; the full suite passes. The `Done\*` model paths are written
 defensively but not exercised against model weights.
 
-**Next work:** build the **UDT task metrics** (§6, [D23]); then run the
-`PRUNE_RUNS` grid (arms × budgets × seeds) on a trained **TUM2TWIN tile**, collect
-rows via `extract_prune_all`, and write `docs/worldsplat_prune_report.md`. The
-reference-geometry adapter (§2.3, `datasets/tum2twin.py` +
-`prep/label_from_reference.py`), label lifting (§3, `vote.py`), the operator
-(§4–5, `prune.py`), the driver (`prune_model.py`), the LOD-family export
-(`export_lod.py`, C3) and the ablation manifest (`experiments/runs.py`) are
-implemented; the pure paths are CPU-tested (`tests/test_tum2twin.py`,
-`tests/test_vote.py`, `tests/test_prune.py`, `tests/test_export_lod.py`,
-`tests/test_semantic_utils.py`) and the CUDA `render` path is exercised only
-against a GPU rasteriser.
+**Next work:** (1) ingest a pre-trained GauU scene (`UPPER_CAMPUS`) into the
+Inria model dir; (2) train the **UAVid SegFormer** and emit class-only composite
+maps on GauU; (3) wire the **semantic budget** (`allocation="per_class"`,
+[D29]); (4) run the `PRUNE_RUNS` grid (arms × budgets × seeds) on `UPPER_CAMPUS`,
+collect rows via `extract_prune_all`, and write
+`docs/worldsplat_prune_report.md`. The label lifting (§3, `vote.py`), the operator
+(§4–5, `prune.py`), the driver (`prune_model.py`) and the LOD-family export
+(`export_lod.py`, C3) are implemented and CPU-tested (`tests/test_vote.py`,
+`tests/test_prune.py`, `tests/test_export_lod.py`, `tests/test_semantic_utils.py`);
+the CUDA `render` path is exercised only against a GPU rasteriser. The TUM2TWIN
+reference adapter (§2.3) and the Grounded-SAM-2 front-end (§2.2.1) are retained as
+fallbacks.

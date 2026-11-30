@@ -1,18 +1,26 @@
 # WorldSplat-Prune — post-reconstruction, semantic-aware Gaussian pruning
 
 This project builds on [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting)
-(Inria GRAPHDECO). **WorldSplat-Prune** is a *post-reconstruction* method: given
-an already-trained 3DGS model, it removes Gaussians to meet a real-time render
-budget while preserving semantic structure, so the pruned asset is usable as a
-simulation substrate for embodied AI. Per-view semantic maps are produced from
-RGB by a prompt-driven front-end (Grounded-SAM-2) and transferred to Gaussians
-by projection/voting; a bounded-confidence, boundary-protecting operator selects
-what to prune.
+(Inria GRAPHDECO). **WorldSplat-Prune** is a *post-reconstruction, training-free*
+method: given an **already-trained** 3DGS model, it removes Gaussians to meet a
+real-time render budget while preserving the scene's **semantic structure**, so
+the pruned asset is a budget-controllable **Level-of-Detail (LoD)** product for
+large-scale urban scenes. Per-view **classes** are lifted onto the Gaussians by
+projection/voting; a **bounded-confidence, boundary-protecting** operator selects
+what to prune, and a **class-conditioned budget** (the *semantic budget*) spends
+the quota per class.
+
+The benchmark is **GauU-Scene** (real, drone-captured, oblique urban scenes with
+pre-trained **CityGaussianV2** models — we prune, we do not train), with
+**class-only** labels from a **SegFormer** segmenter trained on **UAVid**. The
+two headline contributions are **C1** (the training-free pruning operator) and
+**C3** (the semantic budget).
 
 - Design spec: [`docs/worldsplat_prune_spec.md`](docs/worldsplat_prune_spec.md)
-- Dataset prep & registry: [`docs/datasets.md`](docs/datasets.md)
+- Dataset prep & registry (GauU + UAVid; fallbacks): [`docs/datasets.md`](docs/datasets.md)
+- Implementation handoff: [`docs/tasks/gauu_uavid_implementation.md`](docs/tasks/gauu_uavid_implementation.md)
 - Experiment harness (baselines, ablations, metrics): [`experiments/README.md`](experiments/README.md)
-- Colab drivers: [`Run_Experiments.ipynb`](Run_Experiments.ipynb) (train/eval), [`Prepare_Datasets.ipynb`](Prepare_Datasets.ipynb) (HLOC + SAM2 prep)
+- Colab drivers: [`Run_Experiments.ipynb`](Run_Experiments.ipynb) (train/eval), [`Prepare_Datasets.ipynb`](Prepare_Datasets.ipynb) (prep)
 
 ## Relationship to upstream
 

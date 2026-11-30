@@ -29,6 +29,16 @@ from .grounding import (
     parse_phrases,
 )
 from .sam2_box import SAM2BoxLabeler, masks_to_class_maps
+from .segformer import (
+    CLASS_ONLY_STRIDE,
+    NUM_CLASSES,
+    UAVID_CLASSES,
+    UAVID_CLASS_IDS,
+    SegFormerSegmenter,
+    label_dataset,
+    to_composite,
+    write_class_maps,
+)
 
 __all__ = [
     "SAM2BoxLabeler", "masks_to_class_maps",
@@ -36,4 +46,7 @@ __all__ = [
     "match_label_to_phrase", "parse_phrases",
     "Captioner", "CallableCaptioner", "HFCaptioner",
     "extract_phrases", "merge_phrase_lists", "seed_phrase_list",
+    # UAVid SegFormer class-only front-end (T2)
+    "UAVID_CLASSES", "UAVID_CLASS_IDS", "NUM_CLASSES", "CLASS_ONLY_STRIDE",
+    "to_composite", "write_class_maps", "SegFormerSegmenter", "label_dataset",
 ]

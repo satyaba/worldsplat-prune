@@ -1,5 +1,10 @@
 # C1–C3 urban implementation — agent handoff
 
+> **Superseded for the benchmark by [`gauu_uavid_implementation.md`](gauu_uavid_implementation.md)
+> (D25–D32).** The C1 tasks here (T1 class-δ, T2 edge term, T4 LOD family) still
+> stand; the **C2 / reference-geometry** route and the **UDT task metrics** are now
+> optional/context.
+
 Status: **open work**. Owner: any agent picking this up.
 Context doc: [`../worldsplat_prune_spec.md`](../worldsplat_prune_spec.md) (urban framing, D19–D24).
 Scope: make the pipeline genuinely support contributions **C1, C2, C3** (§1.2 of the spec).
