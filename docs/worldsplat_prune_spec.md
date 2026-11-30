@@ -794,9 +794,14 @@ exact LiDAR-geometric metric implementations (§6).
 9. **The semantic budget is opt-in and moves the set only if the partition bites**
    — check the Jaccard/TV diagnostic; a `class_keep` table that barely moves the
    kept set is inert.
-10. **Checkpoint ingestion** — the CityGaussianV2 models are gs-lightning
-    checkpoints, not Inria PLYs; conversion (→ PLY + `cameras.json` + `cfg_args`)
-    must be exact or the vote/eval is wrong.
+10. **Checkpoint ingestion** — the CityGaussianV2 models are **gs-lightning**
+    runs (the CityGaussian `main`/V2 branch is rebased on Gaussian Lightning
+    v0.10.1), not Inria PLYs; conversion (→ PLY + `cameras.json` + `cfg_args`)
+    must be exact or the vote/eval is wrong. **2DGS caveat:** V2 is built on
+    **2D Gaussian Splatting** (`configs/citygsv2_*.yaml`), so a converted PLY may
+    carry 2D primitives; verify it has vanilla-3DGS attributes (`scale_0..2`,
+    `rot_0..3`, `f_dc_*`) before the Inria loader/rasterizer is trusted, else
+    export a 3DGS variant or adapt the loader/renderer.
 11. **Novelty vs in-training semantic density control** — do **not** claim
     "semantic pruning" as new. The moat: **post-hoc / training-free + a *real*
     class source + a semantic budget**. C1 without those reads as incremental.

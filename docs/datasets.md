@@ -67,8 +67,9 @@ scene, with **class-only** labels from a UAVid-trained SegFormer segmenter. We d
 GauU data (COLMAP poses + images + aligned LiDAR) comes from the official site
 (license: sign + email) or the CityGaussianV2 processed release. The pre-trained
 checkpoint (HF `TeslaYang123/CityGaussianV2`, e.g. `UPPER_CAMPUS.zip`) is a
-**gs-lightning** checkpoint, not an Inria PLY, so convert it into the model-dir
-layout the operator/eval expect:
+**gs-lightning run**: the CityGaussian `main` branch (= **V2**) is rebased on
+**Gaussian Lightning v0.10.1**, so the zip is a Lightning `.ckpt` + `config.yaml`,
+not an Inria PLY. Convert it into the model-dir layout the operator/eval expect:
 
 ```
 <DATASET_ROOT>/gauu/<scene>/
@@ -84,8 +85,9 @@ layout the operator/eval expect:
 Steps (mirrors the TUM2TWIN `ckpt2ply` export):
 
 1. **Downsample** images: `python utils/image_downsample.py <scene>/images --factor 3.4175`.
-2. **Checkpoint → PLY**: the CityGaussianV2 `ckpt2ply` utility writes
-   `point_cloud/iteration_<N>/point_cloud.ply` (Inria layout).
+2. **Checkpoint → PLY**: convert with the gs-lightning / CityGaussian
+   `utils/ckpt2ply.py` — `python utils/ckpt2ply.py outputs/<exp>` — which writes
+   `point_cloud/iteration_<N>/point_cloud.ply` in *vanilla 3DGS* format.
 3. **cameras.json + input.ply**: from the repo's COLMAP loader
    (`scene.dataset_readers.sceneLoadTypeCallbacks["Colmap"](..., eval=True)`, as in
    the TUM2TWIN notebook).
@@ -96,6 +98,15 @@ Steps (mirrors the TUM2TWIN `ckpt2ply` export):
 
 > **PINHOLE.** GauU ships COLMAP; ensure the camera model is PINHOLE (drone imagery
 > is rectified — no radial distortion). Otherwise undistort via `convert.py`.
+
+> **2DGS caveat.** CityGaussianV2 is built on **2D Gaussian Splatting** (surfels):
+> the released GauU V2 checkpoints use the **2DGS** model (`configs/citygsv2_*.yaml`;
+> vanilla 3DGS is `configs/citygs_*.yaml`). `ckpt2ply.py` targets vanilla-3DGS
+> format, but a 2DGS source may still export 2D primitives. **Verify the PLY
+> carries `scale_0..2`, `rot_0..3`, `f_dc_*`** so this repo's Inria
+> loader / stock rasterizer can read and render it; otherwise export a 3DGS
+> variant, or adapt the loader/renderer for 2DGS. (The operator itself is
+> geometry-agnostic — `prune.py` only reads opacity + scales.)
 
 > **Code.** `worldsplat_prune.prep.ingest_gauu` (torch-free; unit-tested in
 > `tests/test_ingest_gauu.py`) assembles the model dir — downsample, PLY copy,
