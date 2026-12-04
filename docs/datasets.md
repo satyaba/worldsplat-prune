@@ -136,9 +136,13 @@ UAVid (GT) ─► train SegFormer (mmsegmentation)
 
 Then run the harness with `--label_adapter composite` unchanged (class-only).
 
-- **Toolchain.** mmsegmentation/MMCV pinned to the torch/CUDA version; the
-  SegFormer b5 model is the full `configs/segformer/segformer_mit-b5_…` config
-  (there is no `_base_/models/segformer_mit-b5.py`).
+- **Toolchain.** Train with mmsegmentation + the pure-Python **mmcv-lite**
+  (`mmcv-lite==2.2.0`). The compiled `mmcv` wheels are linked against a specific
+  torch ABI and break on Colab's newer torch (`undefined symbol` in
+  `mmcv._ext`), and SegFormer needs no custom ops; the notebook stubs
+  `mmcv._ext` so the pure-Python op wrappers still import. The SegFormer b5
+  model is the full `configs/segformer/segformer_mit-b5_…` config (there is no
+  `_base_/models/segformer_mit-b5.py`).
 - **Data prep.** `prepare_uavid_labels` normalises the official release
   (`Train/<seq>/Images` + `Train/<seq>/Labels`, or `uavid_train`/`uavid_val`;
   matched case-insensitively) into `images/{train,val}` +
