@@ -136,8 +136,19 @@ UAVid (GT) ─► train SegFormer (mmsegmentation)
 
 Then run the harness with `--label_adapter composite` unchanged (class-only).
 
-- **Toolchain.** mmsegmentation/MMCV pinned to the torch/CUDA version.
+- **Toolchain.** mmsegmentation/MMCV pinned to the torch/CUDA version; the
+  SegFormer b5 model is the full `configs/segformer/segformer_mit-b5_…` config
+  (there is no `_base_/models/segformer_mit-b5.py`).
+- **Data prep.** `prepare_uavid_labels` normalises the official release
+  (`Train/<seq>/Images` + `Train/<seq>/Labels`, or `uavid_train`/`uavid_val`;
+  matched case-insensitively) into `images/{train,val}` +
+  `annotations/{train,val}` and converts the 3-channel RGB labels to the repo's
+  class ids (1..8, `0 == void`); the config then trains with
+  `reduce_zero_label=True` (mmseg sees 0..7).
 - **Scale gap.** UAVid ~50 m vs GauU ~120–150 m; train with scale augmentation.
+- **Id offset.** mmseg's `pred_sem_seg` is 0-based (0..7); the front-end shifts
+  it to the repo's 1..8 ids before encoding, so building (class 1) is never
+  mistaken for void.
 - **Adaptation [D31].** Pseudo-label GauU with the UAVid model, filter by
   cross-view / 3D consistency (lift class votes to COLMAP points → majority →
   reproject), fine-tune, re-infer. Keep a small **hand-labelled held-out** GauU set

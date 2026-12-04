@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from worldsplat_prune.frontend import segformer as sf
 from worldsplat_prune.prep.train_uavid_segformer import (
     filter_pseudo_labels,
+    prepare_uavid_labels,
     write_segformer_config,
 )
 from worldsplat_prune.datasets.composite import (
@@ -97,10 +98,21 @@ def test_write_class_maps_and_adapter_reads_them(tmp_path):
 # --------------------------------------------------------------------------- #
 def test_write_segformer_config(tmp_path):
     p = write_segformer_config(tmp_path / "uavid_segformer.py",
-                               data_root="/data/uavid", max_iters=1234)
+                               data_root="/data/uavid", max_iters=1234,
+                               val_interval=100)
     text = p.read_text()
     assert "num_classes = 8" in text
-    assert "segformer_mit-b5" in text
+    # b5 is a full config, not a (non-existent) ``_base_/models`` file
+    assert "segformer_mit-b5_8xb2-160k_ade20k-512x512.py" in text
+    assert "_base_/models/segformer_mit-b5.py" not in text
+    assert "type='BaseSegDataset'" in text
+    assert "reduce_zero_label=True" in text
+    assert "metainfo = dict(classes=" in text
+    assert "img_suffix = '.png'" in text
+    assert "scale=(2048, 1024)" in text
+    assert "ratio_range=(0.5, 2.0)" in text
+    assert "end=1234" in text
+    assert "interval=100" in text
     assert "PhotoMetricDistortion" in text
     assert "max_iters=1234" in text
 
@@ -112,6 +124,95 @@ def test_write_segformer_config_rejects_mismatch(tmp_path):
         assert "num_classes" in str(e)
     else:  # pragma: no cover
         raise AssertionError("expected a num_classes mismatch error")
+
+
+def test_write_segformer_config_rejects_palette_mismatch(tmp_path):
+    try:
+        write_segformer_config(tmp_path / "c.py", palette=[[0, 0, 0]])
+    except ValueError as e:
+        assert "palette" in str(e)
+    else:  # pragma: no cover
+        raise AssertionError("expected a palette mismatch error")
+
+
+# --------------------------------------------------------------------------- #
+# UAVid label preparation (layout normalisation + RGB -> repo ids)              #
+# --------------------------------------------------------------------------- #
+def test_prepare_uavid_labels(tmp_path):
+    colours = {"a": (128, 0, 0), "b": (0, 0, 0)}  # building -> 1, clutter -> 8
+    # Official zips appear both as Train/Val and as uavid_train/uavid_val.
+    layouts = [
+        (("Train", "Val"), ("Images", "Labels")),
+        (("uavid_train", "uavid_val"), ("images", "labels")),
+    ]
+    for n, (splits, dirs) in enumerate(layouts):
+        src = tmp_path / f"uavid{n}"
+        for split, seq in zip(splits, ("seq1", "seq2")):
+            img_dir = src / split / seq / dirs[0]
+            lbl_dir = src / split / seq / dirs[1]
+            img_dir.mkdir(parents=True)
+            lbl_dir.mkdir(parents=True)
+            for stem, colour in colours.items():
+                Image.fromarray(np.full((4, 5, 3), 10, dtype=np.uint8)).save(
+                    img_dir / f"{stem}.png")
+                label = np.broadcast_to(
+                    np.array(colour, dtype=np.uint8), (4, 5, 3)).copy()
+                Image.fromarray(label).save(lbl_dir / f"{stem}.png")
+
+        summary = prepare_uavid_labels(src)
+        assert summary["splits"]["train"]["images"] == 2
+        assert summary["splits"]["val"]["images"] == 2
+        assert [p.name for p in sorted((src / "images" / "train").glob("*.png"))] == [
+            "train_seq1_a.png", "train_seq1_b.png"]
+        assert [p.name for p in sorted((src / "images" / "val").glob("*.png"))] == [
+            "val_seq2_a.png", "val_seq2_b.png"]
+        assert [p.name for p in sorted((src / "annotations" / "train").glob("*.png"))] == [
+            "train_seq1_a.png", "train_seq1_b.png"]
+
+        a = np.asarray(Image.open(src / "annotations" / "train" / "train_seq1_a.png"))
+        b = np.asarray(Image.open(src / "annotations" / "train" / "train_seq1_b.png"))
+        assert a.dtype == np.uint8 and a.shape == (4, 5)
+        assert set(np.unique(a).tolist()) == {1}
+        assert set(np.unique(b).tolist()) == {8}
+
+        # idempotent: nothing is rewritten on a second pass
+        again = prepare_uavid_labels(src)
+        assert again["splits"]["train"]["images"] == 0
+        assert again["splits"]["train"]["skipped"] == 2
+        assert again["splits"]["val"]["skipped"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# inference offset: mmseg 0..N-1 -> front-end 1..N                              #
+# --------------------------------------------------------------------------- #
+def test_segmenter_predict_offsets_to_repo_ids():
+    import types
+
+    class _Result:
+        class pred_sem_seg:
+            data = np.array([[0, 1, 7]], dtype=np.int64)
+
+    fake = types.ModuleType("mmseg.apis")
+    fake.inference_model = lambda model, rgb: _Result()
+    old_mmseg = sys.modules.get("mmseg")
+    old_apis = sys.modules.get("mmseg.apis")
+    sys.modules["mmseg"] = types.ModuleType("mmseg")
+    sys.modules["mmseg"].apis = fake
+    sys.modules["mmseg.apis"] = fake
+    try:
+        seg = sf.SegFormerSegmenter("cfg", "ckpt")
+        seg._model = object()  # skip init_model
+        out = seg.predict(np.zeros((1, 3, 3), dtype=np.uint8))
+    finally:
+        if old_mmseg is None:
+            sys.modules.pop("mmseg", None)
+        else:
+            sys.modules["mmseg"] = old_mmseg
+        if old_apis is None:
+            sys.modules.pop("mmseg.apis", None)
+        else:
+            sys.modules["mmseg.apis"] = old_apis
+    assert out.tolist() == [1, 2, 8]
 
 
 # --------------------------------------------------------------------------- #

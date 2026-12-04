@@ -124,15 +124,20 @@ class SegFormerSegmenter:
         return self._model
 
     def predict(self, rgb: np.ndarray) -> np.ndarray:
-        """``uint8 [H,W,3]`` RGB -> ``int32 [H,W]`` class ids (0 preserved)."""
+        """``uint8 [H,W,3]`` RGB -> ``int32 [H,W]`` class ids (1..N, 0 == void).
+
+        mmseg's ``pred_sem_seg`` is 0-based (0..N-1); the front-end and the
+        composite encoding use 1..N with 0 reserved for void, so shift by one
+        (otherwise class 0 — building — would be written as void).
+        """
         from mmseg.apis import inference_model
         model = self._load()
         result = inference_model(model, rgb)
         seg = result.pred_sem_seg.data
         if hasattr(seg, "cpu"):
             seg = seg.cpu().numpy()
-        seg = np.asarray(seg).squeeze()
-        return seg.astype(np.int32)
+        seg = np.asarray(seg).squeeze().astype(np.int32)
+        return seg + 1
 
 
 def label_dataset(dataset_dir: str | Path, *, config: str, checkpoint: str,
