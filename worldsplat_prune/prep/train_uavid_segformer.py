@@ -264,7 +264,8 @@ def _find_child(parent: Path, name: str):
 
 def prepare_uavid_labels(src_dir: str | Path, out_dir: str | Path | None = None,
                          *, splits: Sequence[str] = ("train", "val"),
-                         link: bool = True, overwrite: bool = False) -> dict:
+                         link: bool = True, overwrite: bool = False,
+                         resize_long_side: int | None = None) -> dict:
     """Normalise a raw UAVid release for :func:`write_segformer_config`.
 
     The official zip extracts as ``Train/<seq>/Images/*.png`` +
@@ -275,8 +276,14 @@ def prepare_uavid_labels(src_dir: str | Path, out_dir: str | Path | None = None,
     images and converts each label from the UAVid palette to the repo's class ids
     (1..8, 0 == void).
 
+    ``resize_long_side`` (pixels) optionally downscales each image and its label
+    so the longer edge is at most that value (aspect kept; never upscales). The
+    4K UAVid frames are decoded + resized every iteration, which dominates the
+    dataloader; pre-baking them to e.g. 1024 px removes that cost. Labels use
+    nearest-neighbour so class ids stay exact.
+
     Idempotent: existing outputs are skipped unless ``overwrite``. Returns a
-    summary dict ``{"out_dir": ..., "splits": {"train": {...}, ...}}``.
+    summary dict ``{"out_dir": ..., "resize_long_side": ..., "splits": {...}}``.
     """
     src_dir = Path(src_dir)
     if not src_dir.is_dir():
@@ -284,7 +291,8 @@ def prepare_uavid_labels(src_dir: str | Path, out_dir: str | Path | None = None,
     out_dir = Path(out_dir) if out_dir is not None else src_dir
     lut = _uavid_lut()
     wanted = set(splits)
-    summary: dict = {"out_dir": str(out_dir), "splits": {}}
+    summary: dict = {"out_dir": str(out_dir),
+                     "resize_long_side": resize_long_side, "splits": {}}
     found = False
 
     for split, sdir in _iter_split_dirs(src_dir):
@@ -322,16 +330,32 @@ def prepare_uavid_labels(src_dir: str | Path, out_dir: str | Path | None = None,
                     n_skip += 1
                     continue
 
+                # Optional one-off downscale (both image and label, same size).
+                target = None
+                if resize_long_side is not None:
+                    with Image.open(lbl_src) as im:
+                        orig_w, orig_h = im.size
+                    long_side = max(orig_w, orig_h)
+                    if long_side > int(resize_long_side):
+                        s = int(resize_long_side) / long_side
+                        target = (max(1, round(orig_w * s)),
+                                  max(1, round(orig_h * s)))
+
                 if overwrite or not dst_img.exists():
-                    if link:
-                        try:
-                            os.link(img, dst_img)
-                        except OSError:
+                    if target is None:
+                        if link:
+                            try:
+                                os.link(img, dst_img)
+                            except OSError:
+                                import shutil
+                                shutil.copy2(img, dst_img)
+                        else:
                             import shutil
                             shutil.copy2(img, dst_img)
                     else:
-                        import shutil
-                        shutil.copy2(img, dst_img)
+                        with Image.open(img) as im:
+                            im.convert("RGB").resize(
+                                target, Image.BICUBIC).save(dst_img)
                     n_img += 1
 
                 if overwrite or not dst_lbl.exists():
@@ -341,7 +365,10 @@ def prepare_uavid_labels(src_dir: str | Path, out_dir: str | Path | None = None,
                             ids = np.asarray(im).astype(np.uint8)
                         else:
                             ids = lut[_pack_rgb(np.asarray(im.convert("RGB")))]
-                    Image.fromarray(ids).save(dst_lbl)
+                    lbl_img = Image.fromarray(ids)
+                    if target is not None:
+                        lbl_img = lbl_img.resize(target, Image.NEAREST)
+                    lbl_img.save(dst_lbl)
                     n_lbl += 1
 
         summary["splits"][split] = {
@@ -448,6 +475,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                     choices=["config", "train", "adapt", "prepare"])
     ap.add_argument("--config", default=None, help="mmseg config path")
     ap.add_argument("--data_root", default="data/uavid")
+    ap.add_argument("--resize_long_side", type=int, default=None,
+                    help="prepare: downscale images/labels to this long edge")
     ap.add_argument("--mmseg_dir", default=None)
     ap.add_argument("--work_dir", default="work_dirs/uavid_segformer")
     ap.add_argument("--load_from", default=None, help="fine-tune checkpoint")
@@ -468,7 +497,9 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[segformer] config -> {path}")
 
     elif args.mode == "prepare":
-        summary = prepare_uavid_labels(args.data_root, out_dir=args.out_dir)
+        summary = prepare_uavid_labels(
+            args.data_root, out_dir=args.out_dir,
+            resize_long_side=args.resize_long_side)
         print(json.dumps(summary, indent=2))
 
     elif args.mode == "train":

@@ -182,6 +182,25 @@ def test_prepare_uavid_labels(tmp_path):
         assert again["splits"]["val"]["skipped"] == 2
 
 
+def test_prepare_uavid_labels_downscales(tmp_path):
+    src = tmp_path / "uavid"
+    img_dir = src / "Train" / "seq1" / "Images"
+    lbl_dir = src / "Train" / "seq1" / "Labels"
+    img_dir.mkdir(parents=True)
+    lbl_dir.mkdir(parents=True)
+    Image.fromarray(np.full((30, 40, 3), 10, dtype=np.uint8)).save(img_dir / "a.png")
+    label = np.broadcast_to(np.array((128, 0, 0), np.uint8), (30, 40, 3)).copy()
+    Image.fromarray(label).save(lbl_dir / "a.png")
+
+    summary = prepare_uavid_labels(src, splits=("train",), resize_long_side=20)
+    assert summary["resize_long_side"] == 20
+    img = np.asarray(Image.open(src / "images" / "train" / "train_seq1_a.png"))
+    lbl = np.asarray(Image.open(src / "annotations" / "train" / "train_seq1_a.png"))
+    assert img.shape[:2] == (15, 20)          # 40x30 -> 20x15, aspect kept
+    assert lbl.shape == (15, 20)              # image and label stay aligned
+    assert set(np.unique(lbl).tolist()) == {1}  # nearest-neighbour keeps class ids
+
+
 # --------------------------------------------------------------------------- #
 # inference offset: mmseg 0..N-1 -> front-end 1..N                              #
 # --------------------------------------------------------------------------- #

@@ -140,9 +140,14 @@ Then run the harness with `--label_adapter composite` unchanged (class-only).
   (`mmcv-lite==2.2.0`). The compiled `mmcv` wheels are linked against a specific
   torch ABI and break on Colab's newer torch (`undefined symbol` in
   `mmcv._ext`), and SegFormer needs no custom ops; the notebook stubs
-  `mmcv._ext` so the pure-Python op wrappers still import. The SegFormer b5
-  model is the full `configs/segformer/segformer_mit-b5_…` config (there is no
-  `_base_/models/segformer_mit-b5.py`).
+  `mmcv._ext` so the pure-Python op wrappers still import. The base is a full
+  SegFormer config (e.g. `configs/segformer/segformer_mit-{b0,b5}_…`; there is no
+  `_base_/models/segformer_mit-b5.py`); the notebook defaults to **MiT-B0** for
+  speed and can swap to b5 via `MMSEG_BASE`.
+- **Speed.** The notebook trains with **AMP** (`--amp`) and pre-downscales UAVid
+  once (`prepare_uavid_labels(..., resize_long_side=1024)`), so the dataloader
+  does not decode full 4K frames every iteration. Labels are resized
+  nearest-neighbour; images bicubic.
 - **Data prep.** `prepare_uavid_labels` normalises the official release
   (`Train/<seq>/Images` + `Train/<seq>/Labels`, or `uavid_train`/`uavid_val`;
   matched case-insensitively) into `images/{train,val}` +
