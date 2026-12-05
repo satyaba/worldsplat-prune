@@ -488,25 +488,28 @@ def render_dataset_views(model_dir: str | Path, out_dir: str | Path, *,
                          image_ext: str = ".jpg", white_background: bool = False,
                          resolution: int = 1, max_views: Optional[int] = None,
                          view_range: Optional[Sequence[int]] = None,
-                         skip_existing: bool = True, device: str = "cuda",
-                         separate_sh: bool = False, quality: int = 95) -> dict:
+                         skip_existing: bool = True, backend: str = "inria",
+                         device: str = "cuda", separate_sh: bool = False,
+                         quality: int = 95) -> dict:
     """Render every ``cameras.json`` view from the checkpoint (route C).
 
-    Writes ``<out_dir>/<img_name><image_ext>``. Needs CUDA + the CityGaussian
-    rasterizer.
+    Writes ``<out_dir>/<img_name><image_ext>``. Needs CUDA + a rasterizer.
+
+    ``backend``: ``"inria"`` (the Graphdeco rasterizer this repo uses) or
+    ``"gsplat"`` (nerfstudio-project ``gsplat``; lighter forward pass, may avoid
+    OOM — the camera is passed as ``viewmat``/``Ks``).
 
     Large scenes OOM at full resolution, so:
     * ``resolution`` > 1 renders at ``size / resolution`` — use the *same* value
-      in :func:`build_sparse_from_cameras_json` (it scales the intrinsics down;
-      label maps then live at the lower resolution);
+      in :func:`build_sparse_from_cameras_json` (it scales the intrinsics down);
     * ``view_range=(start, stop)`` renders a slice and ``skip_existing`` skips
       already-rendered files, so you can chunk across sessions.
     """
     import torch
-    from types import SimpleNamespace
     from scene.gaussian_model import GaussianModel
-    from scene.cameras import Camera
-    from gaussian_renderer import render
+
+    if backend not in ("inria", "gsplat"):
+        raise ValueError(f"backend must be 'inria' or 'gsplat', got {backend!r}")
 
     model_dir, out_dir = Path(model_dir), Path(out_dir)
     if cameras is None:
@@ -523,11 +526,18 @@ def render_dataset_views(model_dir: str | Path, out_dir: str | Path, *,
     gaussians = GaussianModel(sh_degree)
     gaussians.load_ply(str(model_dir / "point_cloud"
                            / f"iteration_{iteration}" / "point_cloud.ply"))
-    pipe = SimpleNamespace(convert_SHs_python=False, compute_cov3D_python=False,
-                           debug=False, antialiasing=False)
     bg = torch.tensor([1.0, 1.0, 1.0] if white_background else [0.0, 0.0, 0.0],
                       dtype=torch.float32, device=device)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if backend == "inria":
+        from types import SimpleNamespace
+        from scene.cameras import Camera
+        from gaussian_renderer import render
+        pipe = SimpleNamespace(convert_SHs_python=False, compute_cov3D_python=False,
+                               debug=False, antialiasing=False)
+    else:
+        from gsplat import rasterization
 
     n_written = n_skipped = 0
     with torch.no_grad():
@@ -538,25 +548,43 @@ def render_dataset_views(model_dir: str | Path, out_dir: str | Path, *,
             if skip_existing and dst.exists():
                 n_skipped += 1
                 continue
-            R, T = pose_from_json(c)
-            cam = Camera(resolution=(W, H), colmap_id=int(c.get("id", 0)), R=R, T=T,
-                         FoVx=fov_from_focal(c["fx"], w), FoVy=fov_from_focal(c["fy"], h),
-                         depth_params=None, image=Image.new("RGB", (W, H)),
-                         invdepthmap=None, image_name=c["img_name"],
-                         uid=int(c.get("id", 0)), data_device=device)
-            rendered = render(cam, gaussians, pipe, bg,
-                              separate_sh=separate_sh)["render"]
-            arr = (rendered.clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0)
-            img = Image.fromarray(arr.astype("uint8"))
+            R, T = pose_from_json(c)           # R = camera-to-world, T = t_wc
+            if backend == "gsplat":
+                # gsplat wants a world-to-camera viewmat + OpenCV intrinsics.
+                vm = torch.eye(4, dtype=torch.float32, device=device)
+                vm[:3, :3] = torch.as_tensor(R.T, dtype=torch.float32, device=device)
+                vm[:3, 3] = torch.as_tensor(T, dtype=torch.float32, device=device)
+                Ks = torch.tensor(
+                    [[c["fx"] / k, 0.0, W / 2.0],
+                     [0.0, c["fy"] / k, H / 2.0],
+                     [0.0, 0.0, 1.0]], dtype=torch.float32, device=device)
+                rc, _, _ = rasterization(
+                    gaussians.get_xyz, gaussians.get_rotation, gaussians.get_scaling,
+                    gaussians.get_opacity, gaussians.get_features,
+                    vm[None], Ks[None], W, H, sh_degree=sh_degree,
+                    backgrounds=bg[None])
+                arr = (rc[0].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype("uint8")
+            else:
+                cam = Camera(resolution=(W, H), colmap_id=int(c.get("id", 0)), R=R, T=T,
+                             FoVx=fov_from_focal(c["fx"], w), FoVy=fov_from_focal(c["fy"], h),
+                             depth_params=None, image=Image.new("RGB", (W, H)),
+                             invdepthmap=None, image_name=c["img_name"],
+                             uid=int(c.get("id", 0)), data_device=device)
+                rendered = render(cam, gaussians, pipe, bg,
+                                  separate_sh=separate_sh)["render"]
+                arr = (rendered.clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy()
+                       * 255.0).astype("uint8")
+            img = Image.fromarray(arr)
             if dst.suffix.lower() in (".jpg", ".jpeg"):
                 img.save(dst, quality=int(quality))
             else:
                 img.save(dst)
             n_written += 1
-            del rendered, arr, img, cam
+            del arr, img
             torch.cuda.empty_cache()
     return {"n_written": n_written, "n_skipped": n_skipped, "out_dir": str(out_dir),
-            "image_ext": image_ext, "resolution": k, "iteration": int(iteration)}
+            "image_ext": image_ext, "resolution": k, "backend": backend,
+            "iteration": int(iteration)}
 
 
 # --------------------------------------------------------------------------- #
@@ -581,6 +609,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--resolution", type=int, default=1)
     ap.add_argument("--render_resolution", type=int, default=1,
                     help="downscale factor for render/sparse (route C); e.g. 4")
+    ap.add_argument("--backend", default="inria", choices=["inria", "gsplat"],
+                    help="render backend (render mode)")
     ap.add_argument("--max_points", type=int, default=None)
     ap.add_argument("--max_views", type=int, default=None)
     ap.add_argument("--image_prefix", default="")
@@ -613,7 +643,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         out["render"] = render_dataset_views(
             args.model_dir, args.images_dir, iteration=args.iteration,
             sh_degree=args.sh_degree, image_ext=args.image_ext,
-            resolution=args.render_resolution, max_views=args.max_views)
+            resolution=args.render_resolution, max_views=args.max_views,
+            backend=args.backend)
     if args.mode in ("check", "all"):
         if not args.images_dir:
             ap.error("--images_dir is required for --mode check/verify")

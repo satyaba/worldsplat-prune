@@ -237,7 +237,8 @@ python prune_model.py -m "$MODEL/checkpoints/sciart_c9_r4" \
   is what `SciArt_CityGaussian_Prepare.ipynb` does. Large scenes OOM at full
   resolution: pass the same `resolution=k` to render and to the sparse builder
   (it scales the intrinsics too), and use `view_range` + `skip_existing` to chunk
-  across sessions.
+  across sessions. `render_dataset_views(..., backend="gsplat")` swaps the
+  Graphdeco rasterizer for nerfstudio-project `gsplat` (lighter forward pass).
 - **Verify the raw images before trusting labels.** `check` is cheap and
   CPU-only; `verify` renders each camera from the model and compares to the raw
   image — a high PSNR/SSIM means the filename↔pose pairing is right, a low one
