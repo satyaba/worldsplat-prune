@@ -225,10 +225,16 @@ python prune_model.py -m "$MODEL/checkpoints/sciart_c9_r4" \
   stub is written (and the reader now tolerates its absence).
 - **Raw-image naming.** CityGaussian's SciArt `cameras.json` uses MegaNeRF
   **PixSfM stems** (`000000`…) on **undistorted** images, so the raw
-  `6h00001.JPG` names do **not** match. `stage_pixsfm_images` (driven by
-  `SciArt_CityGaussian_Prepare.ipynb`) reads the MegaNeRF `sci-art-pixsfm.tgz`
-  (`mappings.txt` + `{train,val}/metadata/*.pt`), undistorts each raw photo and
-  writes it under the exact `cameras.json` `img_name`.
+  `6h00001.JPG` names do **not** match. `stage_pixsfm_images` (option A) reads
+  the MegaNeRF `sci-art-pixsfm.tgz` (`mappings.txt` + `{train,val}/metadata/*.pt`),
+  undistorts each raw photo and writes it under the exact `cameras.json`
+  `img_name`.
+- **No raw-photo match? Render (option B).** If the raw photos are a different
+  packaging (0 basename overlap with `mappings.txt`), `render_dataset_views`
+  renders every `cameras.json` view from the pretrained checkpoint and writes
+  them as the dataset images (names match exactly, no undistortion), then
+  `build_sparse_from_cameras_json(..., image_suffix=".jpg")`. This is what
+  `SciArt_CityGaussian_Prepare.ipynb` does.
 - **Verify the raw images before trusting labels.** `check` is cheap and
   CPU-only; `verify` renders each camera from the model and compares to the raw
   image — a high PSNR/SSIM means the filename↔pose pairing is right, a low one

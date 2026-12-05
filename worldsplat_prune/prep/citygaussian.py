@@ -105,8 +105,14 @@ def fov_from_focal(focal: float, pixels: int) -> float:
     return 2.0 * math.atan(0.5 * pixels / float(focal))
 
 
+def _image_name(img_name: str, ext: str) -> str:
+    """Append ``ext`` only when ``img_name`` has no suffix of its own."""
+    return img_name if Path(img_name).suffix or not ext else f"{img_name}{ext}"
+
+
 def cameras_json_to_sparse(cameras: Sequence[dict], sparse_dir: str | Path,
-                           *, image_prefix: str = "") -> dict:
+                           *, image_prefix: str = "",
+                           image_suffix: str = "") -> dict:
     """Write COLMAP text ``cameras.txt`` + ``images.txt`` from cameras.json.
 
     One COLMAP camera is emitted per distinct ``(fx, fy, w, h)``, one image per
@@ -138,7 +144,7 @@ def cameras_json_to_sparse(cameras: Sequence[dict], sparse_dir: str | Path,
         R_wc = rot.T
         t_wc = -R_wc @ pos
         q = rotmat2qvec(R_wc)
-        name = f"{image_prefix}{entry['img_name']}"
+        name = f"{image_prefix}{_image_name(entry['img_name'], image_suffix)}"
         pose = " ".join(f"{v:.10f}" for v in q) + " " + \
             " ".join(f"{v:.10f}" for v in t_wc)
         img_lines.append(f"{image_id} {pose} {cid} {name}")
@@ -225,18 +231,22 @@ def build_sparse_from_cameras_json(model_dir: str | Path, *,
                                    out_dir: str | Path | None = None,
                                    iteration: Optional[int] = None,
                                    max_points: Optional[int] = None,
-                                   image_prefix: str = "") -> dict:
+                                   image_prefix: str = "",
+                                   image_suffix: str = "") -> dict:
     """Rebuild ``sparse/0/`` {cameras,images,points3D}.txt/ply from a checkpoint.
 
     ``out_dir`` defaults to ``model_dir`` (so the checkpoint becomes a runnable
     ``--source_path``); pass a separate dir to keep the checkpoint pristine.
+    ``image_suffix`` (e.g. ``".jpg"``) makes the written image names match files
+    that carry an extension (``000000`` -> ``000000.jpg``).
     """
     model_dir = Path(model_dir)
     out_dir = Path(out_dir) if out_dir is not None else model_dir
     sparse = out_dir / "sparse" / "0"
 
     cameras = load_cameras_json(model_dir)
-    summary = cameras_json_to_sparse(cameras, sparse, image_prefix=image_prefix)
+    summary = cameras_json_to_sparse(cameras, sparse, image_prefix=image_prefix,
+                                     image_suffix=image_suffix)
 
     if iteration is None:
         iteration = _max_iteration(model_dir)
@@ -386,7 +396,7 @@ def verify_render_vs_raw(model_dir: str | Path, images_dir: str | Path, *,
 def stage_pixsfm_images(raw_images_dir: str | Path, pixsfm_dir: str | Path,
                         out_dir: str | Path, *, cameras: Optional[Sequence[dict]] = None,
                         splits: Sequence[str] = ("train", "val"),
-                        overwrite: bool = False) -> dict:
+                        image_ext: str = "", overwrite: bool = False) -> dict:
     """Undistort + rename raw photos to the names ``cameras.json`` expects.
 
     Mirrors CityGaussian/MegaNeRF ``copy_images.py``: reads
@@ -438,7 +448,8 @@ def stage_pixsfm_images(raw_images_dir: str | Path, pixsfm_dir: str | Path,
                 f"metadata for {meta_name!r} not found under {pixsfm_dir}")
 
         stem = Path(meta_name).stem
-        out_name = name_for.get(stem, f"{stem}{Path(raw_name).suffix}")
+        out_name = _image_name(name_for.get(stem, f"{stem}{Path(raw_name).suffix}"),
+                               image_ext)
         dst = out_dir / out_name
         if dst.exists() and not overwrite:
             n_skipped += 1
@@ -465,6 +476,67 @@ def stage_pixsfm_images(raw_images_dir: str | Path, pixsfm_dir: str | Path,
             "out_dir": str(out_dir), "pixsfm_dir": str(pixsfm_dir)}
 
 
+def render_dataset_views(model_dir: str | Path, out_dir: str | Path, *,
+                         cameras: Optional[Sequence[dict]] = None,
+                         iteration: Optional[int] = None, sh_degree: int = 3,
+                         image_ext: str = ".jpg", white_background: bool = False,
+                         max_views: Optional[int] = None, device: str = "cuda",
+                         separate_sh: bool = False, quality: int = 95) -> dict:
+    """Render every ``cameras.json`` view from the checkpoint (route C).
+
+    When the raw photos do not match the PixSfM poses, render the training views
+    from the pretrained Gaussians and use those as the dataset images: the names
+    then match ``cameras.json`` exactly and no undistortion is needed. Writes
+    ``<out_dir>/<img_name><image_ext>``. Needs CUDA + the CityGaussian rasterizer.
+    """
+    import torch
+    from types import SimpleNamespace
+    from scene.gaussian_model import GaussianModel
+    from scene.cameras import Camera
+    from gaussian_renderer import render
+
+    model_dir, out_dir = Path(model_dir), Path(out_dir)
+    if cameras is None:
+        cameras = load_cameras_json(model_dir)
+    cameras = sorted(cameras, key=lambda c: c["img_name"])
+    if max_views is not None:
+        cameras = cameras[:int(max_views)]
+    if iteration is None:
+        iteration = _max_iteration(model_dir)
+
+    gaussians = GaussianModel(sh_degree)
+    gaussians.load_ply(str(model_dir / "point_cloud"
+                           / f"iteration_{iteration}" / "point_cloud.ply"))
+    pipe = SimpleNamespace(convert_SHs_python=False, compute_cov3D_python=False,
+                           debug=False, antialiasing=False)
+    bg = torch.tensor([1.0, 1.0, 1.0] if white_background else [0.0, 0.0, 0.0],
+                      dtype=torch.float32, device=device)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    n_written = 0
+    with torch.no_grad():
+        for c in cameras:
+            w, h = int(c["width"]), int(c["height"])
+            R, T = pose_from_json(c)
+            cam = Camera(resolution=(w, h), colmap_id=int(c.get("id", 0)), R=R, T=T,
+                         FoVx=fov_from_focal(c["fx"], w), FoVy=fov_from_focal(c["fy"], h),
+                         depth_params=None, image=Image.new("RGB", (w, h)),
+                         invdepthmap=None, image_name=c["img_name"],
+                         uid=int(c.get("id", 0)), data_device=device)
+            rendered = render(cam, gaussians, pipe, bg,
+                              separate_sh=separate_sh)["render"]
+            arr = (rendered.clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0)
+            dst = out_dir / _image_name(c["img_name"], image_ext)
+            img = Image.fromarray(arr.astype("uint8"))
+            if dst.suffix.lower() in (".jpg", ".jpeg"):
+                img.save(dst, quality=int(quality))
+            else:
+                img.save(dst)
+            n_written += 1
+    return {"n_written": n_written, "out_dir": str(out_dir),
+            "image_ext": image_ext, "iteration": int(iteration)}
+
+
 # --------------------------------------------------------------------------- #
 # CLI                                                                         #
 # --------------------------------------------------------------------------- #
@@ -472,7 +544,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Rebuild/verify a CityGaussian checkpoint for WorldSplat-Prune")
     ap.add_argument("--mode", required=True,
-                    choices=["sparse", "cfg", "check", "verify", "stage", "all"])
+                    choices=["sparse", "cfg", "check", "verify", "stage",
+                             "render", "all"])
     ap.add_argument("--model_dir", required=True)
     ap.add_argument("--images_dir", default=None)
     ap.add_argument("--source_path", default=None)
@@ -487,6 +560,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max_points", type=int, default=None)
     ap.add_argument("--max_views", type=int, default=None)
     ap.add_argument("--image_prefix", default="")
+    ap.add_argument("--image_ext", default=".jpg",
+                    help="image suffix used by sparse/render/stage (e.g. .jpg)")
     args = ap.parse_args(argv)
 
     source_path = args.source_path or args.out_dir or args.model_dir
@@ -495,7 +570,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     if args.mode in ("sparse", "all"):
         out["sparse"] = build_sparse_from_cameras_json(
             args.model_dir, out_dir=args.out_dir, iteration=args.iteration,
-            max_points=args.max_points, image_prefix=args.image_prefix)
+            max_points=args.max_points, image_prefix=args.image_prefix,
+            image_suffix=args.image_ext)
     if args.mode in ("cfg", "all"):
         out["cfg_args"] = str(write_cfg_args(
             args.model_dir, source_path=source_path, sh_degree=args.sh_degree,
@@ -506,7 +582,14 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             ap.error("--raw_images_dir --pixsfm_dir --images_dir are required for stage")
         out["stage"] = stage_pixsfm_images(
             args.raw_images_dir, args.pixsfm_dir, args.images_dir,
-            cameras=load_cameras_json(args.model_dir))
+            cameras=load_cameras_json(args.model_dir), image_ext=args.image_ext)
+    if args.mode == "render" or (args.mode == "all" and args.images_dir):
+        if not args.images_dir:
+            ap.error("--images_dir (output dir) is required for render")
+        out["render"] = render_dataset_views(
+            args.model_dir, args.images_dir, iteration=args.iteration,
+            sh_degree=args.sh_degree, image_ext=args.image_ext,
+            max_views=args.max_views)
     if args.mode in ("check", "all"):
         if not args.images_dir:
             ap.error("--images_dir is required for --mode check/verify")
@@ -531,5 +614,5 @@ __all__ = [
     "load_cameras_json", "rotmat2qvec", "pose_from_json", "fov_from_focal",
     "cameras_json_to_sparse", "gaussian_ply_to_points", "write_points3D",
     "build_sparse_from_cameras_json", "write_cfg_args", "check_raw_images",
-    "stage_pixsfm_images", "verify_render_vs_raw",
+    "stage_pixsfm_images", "render_dataset_views", "verify_render_vs_raw",
 ]
