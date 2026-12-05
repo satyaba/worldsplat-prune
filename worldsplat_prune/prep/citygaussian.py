@@ -558,12 +558,16 @@ def render_dataset_views(model_dir: str | Path, out_dir: str | Path, *,
                     [[c["fx"] / k, 0.0, W / 2.0],
                      [0.0, c["fy"] / k, H / 2.0],
                      [0.0, 0.0, 1.0]], dtype=torch.float32, device=device)
-                rc, _, _ = rasterization(
+                rc, ra, _ = rasterization(
                     gaussians.get_xyz, gaussians.get_rotation, gaussians.get_scaling,
                     gaussians.get_opacity.reshape(-1), gaussians.get_features,
                     vm[None], Ks[None], W, H, sh_degree=sh_degree,
-                    backgrounds=bg[None])
-                arr = (rc[0].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype("uint8")
+                    backgrounds=None)
+                alpha = ra[0]
+                if alpha.dim() == 2:
+                    alpha = alpha[..., None]
+                rgb = rc[0] + (1.0 - alpha) * bg
+                arr = (rgb.clamp(0.0, 1.0).cpu().numpy() * 255.0).astype("uint8")
             else:
                 cam = Camera(resolution=(W, H), colmap_id=int(c.get("id", 0)), R=R, T=T,
                              FoVx=fov_from_focal(c["fx"], w), FoVy=fov_from_focal(c["fy"], h),
