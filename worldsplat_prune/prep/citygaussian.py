@@ -406,6 +406,15 @@ def stage_pixsfm_images(raw_images_dir: str | Path, pixsfm_dir: str | Path,
     if not mappings.exists():
         raise FileNotFoundError(f"no mappings.txt under {pixsfm_dir}")
 
+    # Resolve raw photos whether unzipped flat or nested (index by relative
+    # path, basename, and lowercased basename).
+    raw_index: dict = {}
+    for p in Path(raw_images_dir).rglob("*"):
+        if p.is_file():
+            raw_index.setdefault(p.relative_to(raw_images_dir).as_posix(), p)
+            raw_index.setdefault(p.name, p)
+            raw_index.setdefault(p.name.lower(), p)
+
     name_for: dict = {}
     if cameras is not None:
         for c in cameras:
@@ -440,9 +449,15 @@ def stage_pixsfm_images(raw_images_dir: str | Path, pixsfm_dir: str | Path,
         K = np.array([[float(k[0]), 0.0, float(k[2])],
                       [0.0, float(k[1]), float(k[3])],
                       [0.0, 0.0, 1.0]])
-        distorted = cv2.imread(str(raw_images_dir / raw_name))
+        src = (raw_index.get(raw_name)
+               or raw_index.get(Path(raw_name).name)
+               or raw_index.get(Path(raw_name).name.lower()))
+        if src is None:
+            raise FileNotFoundError(
+                f"raw image {raw_name!r} not found under {raw_images_dir}")
+        distorted = cv2.imread(str(src))
         if distorted is None:
-            raise FileNotFoundError(f"raw image not found: {raw_images_dir / raw_name}")
+            raise FileNotFoundError(f"raw image unreadable: {src}")
         undistorted = cv2.undistort(distorted, K, meta["distortion"].numpy())
         cv2.imwrite(str(dst), undistorted)
         n_written += 1
