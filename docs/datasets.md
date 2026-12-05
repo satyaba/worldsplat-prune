@@ -194,6 +194,47 @@ python -m worldsplat_prune.verify_alignment \
 Overlays class boundaries on the RGB frames; check the predicted classes trace
 real structure before trusting any pruning result.
 
+### 3.5 Pretrained CityGaussian models (no COLMAP)
+
+The CityGaussian checkpoints (e.g. `SciArt.zip` on `TeslaYang123/CityGaussian`)
+ship **only** `<scene>/cameras.json` + `<scene>/point_cloud/iteration_*/point_cloud.ply`
+— no images, no COLMAP and no `cfg_args`. `worldsplat_prune.prep.citygaussian`
+rebuilds the missing pieces from what is there so `prune_model.py` can run:
+
+```bash
+# rebuild sparse/0 (cameras+images from cameras.json; points3D from the
+# Gaussian centres) and a cfg_args stub, into the model dir
+python -m worldsplat_prune.prep.citygaussian --mode all \
+    --model_dir  "$MODEL/checkpoints/sciart_c9_r4" \
+    --images_dir "$DATASET_ROOT/urbanscene3d/sciart/images" \
+    --source_path "$MODEL/checkpoints/sciart_c9_r4"
+
+# then the normal prune path against that dir
+python prune_model.py -m "$MODEL/checkpoints/sciart_c9_r4" \
+    --source_path "$MODEL/checkpoints/sciart_c9_r4" \
+    --label_adapter composite --keep_frac 0.5
+```
+
+- **Cameras.** `camera_to_JSON` is invertible, so `cameras.json` →
+  `sparse/0/{cameras,images}.txt` is lossless (a CPU test round-trips it through
+  `scene_io.load_colmap_scene`).
+- **Points.** The initial SfM cloud is unused once a trained model is loaded;
+  `points3D.{txt,ply}` is rebuilt from the Gaussian centres so the loader is
+  satisfied and the [D31] vote has 3-D anchors (`--max_points N` subsamples).
+- **cfg_args.** `get_combined_args` reads `cfg_args`; the zips have none, so a
+  stub is written (and the reader now tolerates its absence).
+- **Verify the raw images before trusting labels.** `check` is cheap and
+  CPU-only; `verify` renders each camera from the model and compares to the raw
+  image — a high PSNR/SSIM means the filename↔pose pairing is right, a low one
+  means it is not:
+
+```bash
+python -m worldsplat_prune.prep.citygaussian --mode check \
+    --model_dir <model> --images_dir <images>      # existence + aspect ratio
+python -m worldsplat_prune.prep.citygaussian --mode verify \
+    --model_dir <model> --images_dir <images>      # render vs raw (needs CUDA)
+```
+
 ## 4. Preparing `garden` / `bicycle` (Mip-NeRF 360, no GT segmentation)
 
 End-to-end via `Prepare_Datasets.ipynb`; the two scripts it calls are:
