@@ -101,9 +101,9 @@ class OptimizationParams(ParamGroup):
 
 def get_combined_args(parser : ArgumentParser):
     cmdlne_string = sys.argv[1:]
-    cfgfile_string = "Namespace()"
     args_cmdline = parser.parse_args(cmdlne_string)
 
+    cfgfile_string = "Namespace()"
     try:
         cfgfilepath = os.path.join(args_cmdline.model_path, "cfg_args")
         print("Looking for config file in", cfgfilepath)
@@ -112,11 +112,17 @@ def get_combined_args(parser : ArgumentParser):
             cfgfile_string = cfg_file.read()
     except (TypeError, FileNotFoundError, OSError):
         print("Config file not found at", getattr(args_cmdline, "model_path", None))
-        pass
-    args_cfgfile = eval(cfgfile_string)
 
-    merged_dict = vars(args_cfgfile).copy()
-    for k,v in vars(args_cmdline).items():
-        if v != None:
+    try:
+        args_cfgfile = eval(cfgfile_string)
+    except Exception:
+        args_cfgfile = Namespace()
+
+    # Keep every parser key present (None where the CLI left it unset), then let
+    # cfg_args fill the ones the CLI did not set. This avoids attributes missing
+    # from the merged Namespace (e.g. --min_seg_area / --target).
+    merged_dict = vars(args_cmdline).copy()
+    for k, v in vars(args_cfgfile).items():
+        if k not in merged_dict or merged_dict[k] is None:
             merged_dict[k] = v
     return Namespace(**merged_dict)
