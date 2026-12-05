@@ -233,8 +233,11 @@ python prune_model.py -m "$MODEL/checkpoints/sciart_c9_r4" \
   packaging (0 basename overlap with `mappings.txt`), `render_dataset_views`
   renders every `cameras.json` view from the pretrained checkpoint and writes
   them as the dataset images (names match exactly, no undistortion), then
-  `build_sparse_from_cameras_json(..., image_suffix=".jpg")`. This is what
-  `SciArt_CityGaussian_Prepare.ipynb` does.
+  `build_sparse_from_cameras_json(..., image_suffix=".jpg", resolution=k)`. This
+  is what `SciArt_CityGaussian_Prepare.ipynb` does. Large scenes OOM at full
+  resolution: pass the same `resolution=k` to render and to the sparse builder
+  (it scales the intrinsics too), and use `view_range` + `skip_existing` to chunk
+  across sessions.
 - **Verify the raw images before trusting labels.** `check` is cheap and
   CPU-only; `verify` renders each camera from the model and compares to the raw
   image — a high PSNR/SSIM means the filename↔pose pairing is right, a low one
