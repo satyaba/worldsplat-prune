@@ -104,6 +104,36 @@ def write_class_maps(dataset_dir: str | Path,
 # --------------------------------------------------------------------------- #
 # SegFormer inference (lazy mmseg import)                                       #
 # --------------------------------------------------------------------------- #
+def _init_model_compat(init_model, config, checkpoint, device):
+    """``init_model`` with a ``torch>=2.6`` ``weights_only`` fallback.
+
+    PyTorch 2.6 changed ``torch.load``'s default to ``weights_only=True``, which
+    rejects mmengine's ``HistoryBuffer`` stored in the checkpoint ``meta``. We
+    allowlist it, then — for a *trusted* checkpoint (our own training output) —
+    fall back to ``weights_only=False`` if another mmengine global is refused.
+    """
+    import torch
+    try:
+        from mmengine.logging.history_buffer import HistoryBuffer
+        torch.serialization.add_safe_globals([HistoryBuffer])
+    except Exception:
+        pass
+    try:
+        return init_model(config, checkpoint, device=device)
+    except Exception:
+        original = torch.load
+
+        def _load(*args, **kwargs):
+            kwargs.setdefault("weights_only", False)
+            return original(*args, **kwargs)
+
+        torch.load = _load
+        try:
+            return init_model(config, checkpoint, device=device)
+        finally:
+            torch.load = original
+
+
 class SegFormerSegmenter:
     """Thin mmsegmentation SegFormer wrapper: RGB -> class-id map ``[H, W]``.
 
@@ -120,7 +150,8 @@ class SegFormerSegmenter:
     def _load(self):
         if self._model is None:
             from mmseg.apis import init_model     # lazy: needs mmseg + torch
-            self._model = init_model(self.config, self.checkpoint, device=self.device)
+            self._model = _init_model_compat(
+                init_model, self.config, self.checkpoint, self.device)
         return self._model
 
     def predict(self, rgb: np.ndarray) -> np.ndarray:
