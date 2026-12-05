@@ -383,6 +383,73 @@ def verify_render_vs_raw(model_dir: str | Path, images_dir: str | Path, *,
             "rows": rows}
 
 
+def stage_pixsfm_images(raw_images_dir: str | Path, pixsfm_dir: str | Path,
+                        out_dir: str | Path, *, cameras: Optional[Sequence[dict]] = None,
+                        splits: Sequence[str] = ("train", "val"),
+                        overwrite: bool = False) -> dict:
+    """Undistort + rename raw photos to the names ``cameras.json`` expects.
+
+    Mirrors CityGaussian/MegaNeRF ``copy_images.py``: reads
+    ``<pixsfm_dir>/mappings.txt`` (``raw_name,metadata_name``), loads the PixSfM
+    camera in ``<pixsfm_dir>/{train,val}/metadata/<metadata_name>`` (keys
+    ``intrinsics`` ``[fx,fy,cx,cy]``, ``distortion``, ``H``, ``W``), undistorts
+    the raw photo and writes ``<out_dir>/<name>``. With ``cameras``, ``<name>``
+    is the matching ``cameras.json`` ``img_name`` (extension included); else
+    ``<stem><raw_ext>``. Needs ``cv2`` + ``torch`` (lazy) — Colab/GPU-time.
+    """
+    import cv2                                                     # lazy
+    import torch                                                   # lazy
+
+    raw_images_dir, pixsfm_dir, out_dir = (
+        Path(raw_images_dir), Path(pixsfm_dir), Path(out_dir))
+    mappings = pixsfm_dir / "mappings.txt"
+    if not mappings.exists():
+        raise FileNotFoundError(f"no mappings.txt under {pixsfm_dir}")
+
+    name_for: dict = {}
+    if cameras is not None:
+        for c in cameras:
+            name_for[Path(c["img_name"]).stem] = c["img_name"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n_written = n_skipped = 0
+    for line in mappings.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        raw_name, meta_name = [t.strip() for t in line.split(",")]
+        meta_path = None
+        for split in splits:
+            cand = pixsfm_dir / split / "metadata" / meta_name
+            if cand.exists():
+                meta_path = cand
+                break
+        if meta_path is None:
+            raise FileNotFoundError(
+                f"metadata for {meta_name!r} not found under {pixsfm_dir}")
+
+        stem = Path(meta_name).stem
+        out_name = name_for.get(stem, f"{stem}{Path(raw_name).suffix}")
+        dst = out_dir / out_name
+        if dst.exists() and not overwrite:
+            n_skipped += 1
+            continue
+
+        meta = torch.load(meta_path, map_location="cpu")
+        k = meta["intrinsics"]
+        K = np.array([[float(k[0]), 0.0, float(k[2])],
+                      [0.0, float(k[1]), float(k[3])],
+                      [0.0, 0.0, 1.0]])
+        distorted = cv2.imread(str(raw_images_dir / raw_name))
+        if distorted is None:
+            raise FileNotFoundError(f"raw image not found: {raw_images_dir / raw_name}")
+        undistorted = cv2.undistort(distorted, K, meta["distortion"].numpy())
+        cv2.imwrite(str(dst), undistorted)
+        n_written += 1
+    return {"n_written": n_written, "n_skipped": n_skipped,
+            "out_dir": str(out_dir), "pixsfm_dir": str(pixsfm_dir)}
+
+
 # --------------------------------------------------------------------------- #
 # CLI                                                                         #
 # --------------------------------------------------------------------------- #
@@ -390,11 +457,15 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Rebuild/verify a CityGaussian checkpoint for WorldSplat-Prune")
     ap.add_argument("--mode", required=True,
-                    choices=["sparse", "cfg", "check", "verify", "all"])
+                    choices=["sparse", "cfg", "check", "verify", "stage", "all"])
     ap.add_argument("--model_dir", required=True)
     ap.add_argument("--images_dir", default=None)
     ap.add_argument("--source_path", default=None)
     ap.add_argument("--out_dir", default=None)
+    ap.add_argument("--raw_images_dir", default=None,
+                    help="stage: raw UrbanScene3D photos")
+    ap.add_argument("--pixsfm_dir", default=None,
+                    help="stage: MegaNeRF sci-art-pixsfm dir (mappings.txt + metadata/)")
     ap.add_argument("--iteration", type=int, default=None)
     ap.add_argument("--sh_degree", type=int, default=3)
     ap.add_argument("--resolution", type=int, default=1)
@@ -414,6 +485,13 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         out["cfg_args"] = str(write_cfg_args(
             args.model_dir, source_path=source_path, sh_degree=args.sh_degree,
             resolution=args.resolution))
+    if args.mode == "stage" or (args.mode == "all" and args.raw_images_dir
+                                and args.pixsfm_dir and args.images_dir):
+        if not (args.raw_images_dir and args.pixsfm_dir and args.images_dir):
+            ap.error("--raw_images_dir --pixsfm_dir --images_dir are required for stage")
+        out["stage"] = stage_pixsfm_images(
+            args.raw_images_dir, args.pixsfm_dir, args.images_dir,
+            cameras=load_cameras_json(args.model_dir))
     if args.mode in ("check", "all"):
         if not args.images_dir:
             ap.error("--images_dir is required for --mode check/verify")
@@ -438,5 +516,5 @@ __all__ = [
     "load_cameras_json", "rotmat2qvec", "pose_from_json", "fov_from_focal",
     "cameras_json_to_sparse", "gaussian_ply_to_points", "write_points3D",
     "build_sparse_from_cameras_json", "write_cfg_args", "check_raw_images",
-    "verify_render_vs_raw",
+    "stage_pixsfm_images", "verify_render_vs_raw",
 ]

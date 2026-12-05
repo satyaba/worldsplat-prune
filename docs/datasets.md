@@ -223,6 +223,12 @@ python prune_model.py -m "$MODEL/checkpoints/sciart_c9_r4" \
   satisfied and the [D31] vote has 3-D anchors (`--max_points N` subsamples).
 - **cfg_args.** `get_combined_args` reads `cfg_args`; the zips have none, so a
   stub is written (and the reader now tolerates its absence).
+- **Raw-image naming.** CityGaussian's SciArt `cameras.json` uses MegaNeRF
+  **PixSfM stems** (`000000`…) on **undistorted** images, so the raw
+  `6h00001.JPG` names do **not** match. `stage_pixsfm_images` (driven by
+  `SciArt_CityGaussian_Prepare.ipynb`) reads the MegaNeRF `sci-art-pixsfm.tgz`
+  (`mappings.txt` + `{train,val}/metadata/*.pt`), undistorts each raw photo and
+  writes it under the exact `cameras.json` `img_name`.
 - **Verify the raw images before trusting labels.** `check` is cheap and
   CPU-only; `verify` renders each camera from the model and compares to the raw
   image — a high PSNR/SSIM means the filename↔pose pairing is right, a low one
