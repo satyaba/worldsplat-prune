@@ -85,6 +85,51 @@ def _resolve_band(a):
     return a.band
 
 
+def _load_scene_no_images(dataset, iteration):
+    """Load the Gaussians + a lightweight camera list from ``sparse/0``.
+
+    The vote only needs camera poses/intrinsics, the label maps and the Gaussian
+    centres — not the RGB frames. ``Scene`` loads every image onto the GPU, which
+    is tens of GB for a multi-thousand-view scene, so this builds ``MiniCam``s
+    straight from the COLMAP model instead.
+    """
+    import math
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from utils.system_utils import searchForMaxIteration
+    from utils.graphics_utils import getWorld2View2, getProjectionMatrix
+    from scene.cameras import MiniCam
+    from worldsplat_prune.prep import scene_io as sio
+
+    gaussians = GaussianModel(dataset.sh_degree)
+    pc_dir = os.path.join(dataset.model_path, "point_cloud")
+    it = searchForMaxIteration(pc_dir) if iteration in (None, -1) else iteration
+    gaussians.load_ply(os.path.join(pc_dir, f"iteration_{it}", "point_cloud.ply"))
+
+    scene_io = sio.load_colmap_scene(os.path.join(dataset.source_path, "sparse", "0"))
+    cams, centers = [], []
+    for c in scene_io.cameras:
+        W, H = int(c.width), int(c.height)
+        fovx = 2.0 * math.atan(0.5 * W / c.fx)
+        fovy = 2.0 * math.atan(0.5 * H / c.fy)
+        wvt = torch.tensor(getWorld2View2(c.R_wc.T, c.t_wc)).transpose(0, 1).cuda()
+        proj = getProjectionMatrix(znear=0.01, zfar=100.0, fovX=fovx,
+                                   fovY=fovy).transpose(0, 1).cuda()
+        fpt = (wvt.unsqueeze(0).bmm(proj.unsqueeze(0))).squeeze(0)
+        cam = MiniCam(W, H, fovy, fovx, 0.01, 100.0, wvt, fpt)
+        cam.image_name = c.name
+        cams.append(cam)
+        centers.append(cam.camera_center.detach().cpu().numpy())
+    centers = np.stack(centers)
+    radius = float(np.linalg.norm(centers - centers.mean(0), axis=1).max())
+
+    scene = SimpleNamespace(cameras_extent=radius, loaded_iter=int(it),
+                            getTrainCameras=lambda: cams, getTestCameras=lambda: [])
+    return gaussians, scene
+
+
 def load_and_vote(dataset, iteration, pipe, a):
     """Load the frozen model and compute the vote bundle (§3).
 
@@ -96,8 +141,11 @@ def load_and_vote(dataset, iteration, pipe, a):
     dataset.depths = ""
     _fill_model_defaults(dataset)
 
-    gaussians = GaussianModel(dataset.sh_degree)
-    scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
+    if getattr(a, "no_images", False):
+        gaussians, scene = _load_scene_no_images(dataset, iteration)
+    else:
+        gaussians = GaussianModel(dataset.sh_degree)
+        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
     cams = scene.getTrainCameras()
     print(f"[prune] {gaussians.get_xyz.shape[0]} gaussians | "
           f"{len(cams)} train cameras | extent {scene.cameras_extent:.3f}")
@@ -173,6 +221,10 @@ if __name__ == "__main__":
     model = ModelParams(parser, sentinel=True)
     pipeline = PipelineParams(parser)
     parser.add_argument("--iteration", default=-1, type=int)
+    parser.add_argument("--no_images", action="store_true",
+                        help="build cameras from sparse/0 (MiniCam) instead of "
+                             "loading every RGB frame via Scene; needed for "
+                             "multi-thousand-view scenes")
     # label source
     parser.add_argument("--label_adapter", default=None, type=str,
                         help="worldsplat_prune/datasets adapter (e.g. composite)")
