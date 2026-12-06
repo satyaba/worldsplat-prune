@@ -126,6 +126,29 @@ def test_per_segment_allocation_spreads_the_quota():
     assert lost1 >= 1 and lost2 >= 1 and lost1 + lost2 == 3
 
 
+def test_per_class_budget_respects_table():
+    # stride=1 so `seg` is read as the class id directly
+    seg, purity, d, alpha, scaling = _inputs(6, seg=[1, 1, 1, 2, 2, 2])
+    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5,
+                 keep_frac_class={1: 1.0, 2: 0.0}, stride=1)
+    kept1 = int((plan.keep & (seg == 1)).sum().item())
+    kept2 = int((plan.keep & (seg == 2)).sum().item())
+    assert kept1 == 3 and kept2 == 0      # keep all of 1, none of 2
+    assert plan.n_after == 3
+    assert plan.meta["keep_frac_class"] == {1: 1.0, 2: 0.0}
+
+
+def test_per_class_budget_defaults_to_keep_frac():
+    seg, purity, d, alpha, scaling = _inputs(6, seg=[1, 1, 1, 2, 2, 2])
+    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5,
+                 keep_frac_class={1: 1.0}, stride=1)   # class 2 unlisted
+    kept1 = int((plan.keep & (seg == 1)).sum().item())
+    kept2 = int((plan.keep & (seg == 2)).sum().item())
+    assert kept1 == 3
+    assert kept2 in (1, 2)                 # round(0.5 * 3)
+    assert plan.n_after == kept1 + kept2
+
+
 def test_random_control_runs_and_hits_budget():
     seg, purity, d, alpha, scaling = _inputs(20)
     plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5, random_control=True)

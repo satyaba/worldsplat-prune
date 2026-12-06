@@ -173,7 +173,8 @@ def _plan_kwargs(a) -> dict:
         epsilon=a.epsilon, strength=a.strength, curve=a.curve,
         use_band=(not a.no_band) and (not a.random), use_purity=(not a.no_purity),
         allocation=a.allocation, target=a.target_, random_control=a.random,
-        seed=a.seed, band=_resolve_band(a))
+        seed=a.seed, band=_resolve_band(a),
+        keep_frac_class=getattr(a, "keep_frac_class", None))
 
 
 def run(dataset, iteration, pipe, a, out_dir=None) -> dict:
@@ -247,6 +248,11 @@ if __name__ == "__main__":
     # pruning (§4-5)
     parser.add_argument("--keep_frac", default=0.5, type=float)
     parser.add_argument("--n_target", default=None, type=int)
+    parser.add_argument("--keep_frac_class", default=None, action="append",
+                        metavar="CLASS:FRAC",
+                        help="per-class keep fraction (repeatable 'class:frac' "
+                             "pairs and/or a JSON path); unspecified classes use "
+                             "--keep_frac")
     parser.add_argument("--band", default=None, type=float)
     parser.add_argument("--band_class", default=None, action="append",
                         metavar="CLASS:DELTA",
@@ -292,6 +298,7 @@ if __name__ == "__main__":
     args.label_adapter = args.label_adapter or "replica"
     args.min_seg_area = args.min_seg_area or 0
     args.target_ = args.target
+    args.keep_frac_class = prune_mod.parse_band_class(args.keep_frac_class) or None
 
     safe_state(args.quiet)
     if args.export_family:

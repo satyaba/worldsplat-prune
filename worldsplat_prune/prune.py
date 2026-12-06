@@ -238,6 +238,7 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
                  use_band: bool = True,
                  use_purity: bool = True,
                  allocation: str = "global",
+                 keep_frac_class: Optional[Mapping[int, float]] = None,
                  target: Optional[int] = None,
                  dead_extent_frac: float = DEFAULT_EXTENT_FRAC,
                  random_control: bool = False,
@@ -307,34 +308,64 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
     alive = ~dead
     n_rem = N - k_dead
 
-    # ---- budget ---------------------------------------------------------- #
-    if n_target is None:
-        n_target = int(round(float(keep_frac) * N))
-    n_target = max(0, min(int(n_target), N))
-
-    reachable_floor = n_target >= n_protected
-    reachable_ceiling = n_target <= n_rem
-
     # ---- (2) selection --------------------------------------------------- #
     if random_control:
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
-        noise = torch.rand(N, generator=gen).to(device)
-        score = noise
+        score = torch.rand(N, generator=gen).to(device)
     else:
         score = score_gaussians(alpha, scaling, purity, strength=strength,
                                 curve=curve, use_purity=use_purity)
 
     keep = alive.clone()
-    if n_target >= n_rem:
-        # above the ceiling: keep every survivor, delete no contested
-        pass
-    elif n_target <= n_protected:
-        # below the floor: the protected set alone exceeds the budget
-        keep = protected & alive
+    if keep_frac_class is not None:
+        # Per-class budget: class c keeps round(frac_c * N_c), frac_c from the
+        # table or the global keep_frac; protected/dead still gate. Deletions
+        # come from each class's lowest-scoring contested Gaussians.
+        if class_of is not None:
+            cls = class_of(seg)
+        else:
+            cls = torch.div(seg, int(stride), rounding_mode="floor")
+        sum_target = 0
+        for c in torch.unique(cls):
+            cid = int(c.item())
+            frac = float(keep_frac_class.get(cid, keep_frac))
+            m = cls == cid
+            n_c = int(m.sum().item())
+            if n_c == 0:
+                continue
+            target_c = int(round(frac * n_c))
+            sum_target += target_c
+            alive_c = m & alive
+            prot_c = m & protected
+            cont_c = m & contested
+            n_del = int(alive_c.sum().item()) - max(target_c, int(prot_c.sum().item()))
+            n_del = min(max(n_del, 0), int(cont_c.sum().item()))
+            if n_del > 0:
+                ci = torch.nonzero(cont_c, as_tuple=False).squeeze(1)
+                chosen = torch.topk(score[ci], n_del, largest=False).indices
+                keep[ci[chosen]] = False
+        n_target = int(sum_target)
+        reachable_floor = n_target >= n_protected
+        reachable_ceiling = n_target <= n_rem
     else:
-        k = n_rem - n_target
-        delete = _select_lowest(contested, score, k, seg, allocation)
-        keep = alive & ~delete
+        # ---- (1) budget -------------------------------------------------- #
+        if n_target is None:
+            n_target = int(round(float(keep_frac) * N))
+        n_target = max(0, min(int(n_target), N))
+
+        reachable_floor = n_target >= n_protected
+        reachable_ceiling = n_target <= n_rem
+
+        if n_target >= n_rem:
+            # above the ceiling: keep every survivor, delete no contested
+            pass
+        elif n_target <= n_protected:
+            # below the floor: the protected set alone exceeds the budget
+            keep = protected & alive
+        else:
+            k = n_rem - n_target
+            delete = _select_lowest(contested, score, k, seg, allocation)
+            keep = alive & ~delete
 
     k_contested = int((contested & ~keep).sum().item())
     n_after = int(keep.sum().item())
@@ -350,6 +381,8 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
         meta={"use_band": use_band, "use_purity": use_purity,
               "strength": float(strength), "curve": float(curve),
               "band": band_default, "band_class": band_table,
+              "keep_frac_class": {int(k): float(v) for k, v in
+                                  (keep_frac_class or {}).items()},
               "epsilon": float(epsilon),
               "extent": float(extent), "random_control": bool(random_control)})
 
