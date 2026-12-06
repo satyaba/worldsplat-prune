@@ -81,7 +81,11 @@ def _mean(xs) -> float | None:
 
 
 def _fill_model_defaults(dataset) -> None:
-    """Give a vanilla (upstream graphdeco) cfg_args the fields this fork reads."""
+    """Give a vanilla (upstream graphdeco) cfg_args the fields this fork reads.
+
+    ``ModelParams`` is sentinel (defaults ``None``) expecting ``cfg_args`` to
+    supply them; CityGaussian zips ship none, so fill any ``None`` here.
+    """
     defaults = {
         "images": "images",
         "depths": "",
@@ -90,9 +94,10 @@ def _fill_model_defaults(dataset) -> None:
         "train_test_exp": False,
         "eval": False,
         "data_device": "cuda",
+        "sh_degree": 3,
     }
     for k, v in defaults.items():
-        if not hasattr(dataset, k):
+        if getattr(dataset, k, None) is None:
             setattr(dataset, k, v)
 
 
