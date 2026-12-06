@@ -31,6 +31,7 @@ from argparse import ArgumentParser
 import cv2
 import numpy as np
 import torch
+from PIL import Image
 
 from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import render
@@ -104,17 +105,105 @@ def _fill_model_defaults(dataset) -> None:
 # --------------------------------------------------------------------------- #
 # evaluation                                                                   #
 # --------------------------------------------------------------------------- #
+def _render_gsplat(v, gaussians, bg, sh_degree):
+    """gsplat RGB render ``[3,H,W]`` (same contract as ``render(...)['render']``)."""
+    import math
+    from gsplat import rasterization
+
+    H, W = int(v.image_height), int(v.image_width)
+    vm = getattr(v, "viewmat", None)
+    if vm is None:                                # graphdeco Camera
+        vm = torch.eye(4, device="cuda")
+        vm[:3, :3] = torch.as_tensor(v.R, dtype=torch.float32, device="cuda").T
+        vm[:3, 3] = torch.as_tensor(v.T, dtype=torch.float32, device="cuda")
+    ks = getattr(v, "Ks", None)
+    if ks is None:
+        fx = 0.5 * W / math.tan(0.5 * v.FoVx)
+        fy = 0.5 * H / math.tan(0.5 * v.FoVy)
+        ks = torch.tensor([[fx, 0.0, W / 2.0],
+                           [0.0, fy, H / 2.0],
+                           [0.0, 0.0, 1.0]], dtype=torch.float32, device="cuda")
+
+    rc, ra, _ = rasterization(
+        gaussians.get_xyz, gaussians.get_rotation, gaussians.get_scaling,
+        gaussians.get_opacity.reshape(-1), gaussians.get_features,
+        vm[None], ks[None], W, H, sh_degree=sh_degree, backgrounds=None)
+    a = ra[0]
+    if a.dim() == 2:
+        a = a[..., None]
+    rgb = rc[0] + (1.0 - a) * bg
+    return rgb.clamp(0.0, 1.0).permute(2, 0, 1)
+
+
+def _load_gt(v, images_dir, device):
+    """On-demand GT frame ``[3,H,W]`` resized to the camera resolution."""
+    p = os.path.join(images_dir, v.image_name)
+    im = Image.open(p).convert("RGB").resize((int(v.image_width), int(v.image_height)))
+    arr = torch.from_numpy(np.asarray(im)).float().div_(255.0)
+    return arr.permute(2, 0, 1).to(device)
+
+
+def _load_eval_scene_no_images(dataset, iteration):
+    """Gaussians + ``MiniCam`` cameras from ``sparse/0`` (no RGB loaded up-front)."""
+    import math
+    from types import SimpleNamespace
+    from utils.system_utils import searchForMaxIteration
+    from utils.graphics_utils import getWorld2View2, getProjectionMatrix
+    from scene.cameras import MiniCam
+    from worldsplat_prune.prep import scene_io as sio
+
+    gaussians = GaussianModel(dataset.sh_degree)
+    pc_dir = os.path.join(dataset.model_path, "point_cloud")
+    it = searchForMaxIteration(pc_dir) if iteration in (None, -1) else iteration
+    gaussians.load_ply(os.path.join(pc_dir, f"iteration_{it}", "point_cloud.ply"))
+
+    scene = sio.load_colmap_scene(os.path.join(dataset.source_path, "sparse", "0"))
+    cams, centers = [], []
+    for c in scene.cameras:
+        W, H = int(c.width), int(c.height)
+        fovx = 2.0 * math.atan(0.5 * W / c.fx)
+        fovy = 2.0 * math.atan(0.5 * H / c.fy)
+        wvt = torch.tensor(getWorld2View2(c.R_wc.T, c.t_wc)).transpose(0, 1).cuda()
+        proj = getProjectionMatrix(znear=0.01, zfar=100.0, fovX=fovx,
+                                   fovY=fovy).transpose(0, 1).cuda()
+        fpt = (wvt.unsqueeze(0).bmm(proj.unsqueeze(0))).squeeze(0)
+        cam = MiniCam(W, H, fovy, fovx, 0.01, 100.0, wvt, fpt)
+        cam.image_name = c.name
+        vm = torch.eye(4, device="cuda")
+        vm[:3, :3] = torch.as_tensor(c.R_wc, dtype=torch.float32, device="cuda")
+        vm[:3, 3] = torch.as_tensor(c.t_wc, dtype=torch.float32, device="cuda")
+        cam.viewmat = vm
+        cam.Ks = torch.tensor([[c.fx, 0.0, W / 2.0],
+                               [0.0, c.fy, H / 2.0],
+                               [0.0, 0.0, 1.0]], dtype=torch.float32, device="cuda")
+        cams.append(cam)
+        centers.append(cam.camera_center.detach().cpu().numpy())
+    centers = np.stack(centers)
+    radius = float(np.linalg.norm(centers - centers.mean(0), axis=1).max())
+    return gaussians, SimpleNamespace(
+        loaded_iter=int(it), cameras_extent=radius,
+        getTrainCameras=lambda: cams, getTestCameras=lambda: [])
+
+
 def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
-                   boundary_band, lpips_criterion, bg):
+                   boundary_band, lpips_criterion, bg, *,
+                   backend="inria", images_dir=None):
     psnrs, ssims, lpipss = [], [], []
     psnrs_b, lpipss_b, psnrs_i, lpipss_i = [], [], [], []
     n_band = 0
 
     with torch.no_grad():
         for v in views:
-            pkg = render(v, gaussians, pipe, bg)
-            img = pkg["render"].clamp(0.0, 1.0)
-            gt = v.original_image[:3].clamp(0.0, 1.0)
+            if backend == "gsplat":
+                img = _render_gsplat(v, gaussians, bg, gaussians.max_sh_degree)
+            else:
+                img = render(v, gaussians, pipe, bg)["render"]
+            img = img.clamp(0.0, 1.0)
+            orig = getattr(v, "original_image", None)
+            if orig is not None:
+                gt = orig[:3].clamp(0.0, 1.0)
+            else:                                   # no_images: load GT on demand
+                gt = _load_gt(v, images_dir, img.device).clamp(0.0, 1.0)
 
             if getattr(dataset, "train_test_exp", False):
                 half = img.shape[-1] // 2
@@ -169,13 +258,17 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
 
 def run(dataset, iteration, pipe, skip_train, skip_test, boundary_band,
         json_out=None, lpips_net=DEFAULT_LPIPS_NET,
-        adapter_name="replica", label_dir="", min_seg_area=0):
+        adapter_name="replica", label_dir="", min_seg_area=0,
+        backend="inria", no_images=False):
     # HLOC/COLMAP scenes here have no depth: force depth mode off.
     dataset.depths = ""
     _fill_model_defaults(dataset)
 
-    gaussians = GaussianModel(dataset.sh_degree)
-    scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
+    if no_images:
+        gaussians, scene = _load_eval_scene_no_images(dataset, iteration)
+    else:
+        gaussians = GaussianModel(dataset.sh_degree)
+        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
 
     bg = torch.tensor([1, 1, 1] if dataset.white_background else [0, 0, 0],
                       dtype=torch.float32, device="cuda")
@@ -218,7 +311,8 @@ def run(dataset, iteration, pipe, skip_train, skip_test, boundary_band,
         criterion = _make_lpips(lpips_net)
         results["splits"][name] = evaluate_split(
             gaussians, scene, dataset, pipe, cams, name, store, boundary_band,
-            criterion, bg)
+            criterion, bg, backend=backend,
+            images_dir=os.path.join(dataset.source_path, dataset.images))
 
     print(f"[eval] gaussians: {results['gaussians']}")
     if json_out:
@@ -255,6 +349,11 @@ if __name__ == "__main__":
     parser.add_argument("--json_out", default="", type=str, help="write metrics JSON here")
     parser.add_argument("--lpips_net", default=DEFAULT_LPIPS_NET, type=str,
                         choices=["alex", "vgg", "squeeze"])
+    parser.add_argument("--backend", default="inria", choices=["inria", "gsplat"],
+                        help="RGB rasterizer for evaluation")
+    parser.add_argument("--no_images", action="store_true",
+                        help="build cameras from sparse/0 (MiniCam) and load GT "
+                             "frames on demand instead of loading every image")
     # Label source for the band/interior split. Defaults are None so
     # get_combined_args lets the values saved in cfg_args at train time win;
     # fall back to the Replica adapter when neither source is present.
@@ -275,4 +374,5 @@ if __name__ == "__main__":
         args.json_out or None, args.lpips_net,
         adapter_name=adapter_name or "replica",
         label_dir=label_dir or "",
-        min_seg_area=min_seg_area or 0)
+        min_seg_area=min_seg_area or 0,
+        backend=args.backend, no_images=args.no_images)
