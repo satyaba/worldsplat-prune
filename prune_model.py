@@ -44,11 +44,17 @@ from worldsplat_prune.vote import vote_classes_over_views
 
 
 def _fill_model_defaults(dataset) -> None:
-    """Give a vanilla (upstream graphdeco) cfg_args the fields this fork reads."""
+    """Give a vanilla (upstream graphdeco) cfg_args the fields this fork reads.
+
+    ``ModelParams`` is built with ``sentinel=True`` (defaults ``None``) on
+    purpose, expecting ``cfg_args`` to supply them; when a checkpoint ships no
+    ``cfg_args`` (like the CityGaussian zips) they would stay ``None``, so fill
+    any ``None`` with the fork's defaults here.
+    """
     for k, v in {"images": "images", "depths": "", "resolution": -1,
                  "white_background": False, "train_test_exp": False,
-                 "eval": False, "data_device": "cuda"}.items():
-        if not hasattr(dataset, k):
+                 "eval": False, "data_device": "cuda", "sh_degree": 3}.items():
+        if getattr(dataset, k, None) is None:
             setattr(dataset, k, v)
 
 
