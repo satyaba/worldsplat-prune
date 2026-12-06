@@ -34,7 +34,6 @@ import torch
 from PIL import Image
 
 from arguments import ModelParams, PipelineParams, get_combined_args
-from gaussian_renderer import render
 from scene import Scene
 from scene.gaussian_model import GaussianModel
 from utils.general_utils import safe_state
@@ -197,7 +196,8 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
             if backend == "gsplat":
                 img = _render_gsplat(v, gaussians, bg, gaussians.max_sh_degree)
             else:
-                img = render(v, gaussians, pipe, bg)["render"]
+                from gaussian_renderer import render as _render   # lazy: Inria ext
+                img = _render(v, gaussians, pipe, bg)["render"]
             img = img.clamp(0.0, 1.0)
             orig = getattr(v, "original_image", None)
             if orig is not None:
