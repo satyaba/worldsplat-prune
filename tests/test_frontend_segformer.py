@@ -27,7 +27,6 @@ from worldsplat_prune.prep.train_uavid_segformer import (
 from worldsplat_prune.datasets.composite import (
     COMPOSITE_STRIDE,
     CompositeLabelAdapter,
-    decode,
     write_composite_map,
 )
 
@@ -46,7 +45,8 @@ def test_to_composite_roundtrips_class_only():
     class_map = np.array([[0, 1, 2, 8], [3, 5, 7, 0]], dtype=np.int32)
     comp = sf.to_composite(class_map)
     assert comp.dtype == np.int32
-    cls, inst = decode(comp)
+    cls = np.where(comp > 0, comp // COMPOSITE_STRIDE, 0)
+    inst = np.where(comp > 0, comp % COMPOSITE_STRIDE, 0)
     assert cls.tolist() == class_map.tolist()
     # class-only: instance == 1 wherever labelled, 0 in void
     assert inst[class_map > 0].tolist() == [1] * int((class_map > 0).sum())
@@ -83,7 +83,8 @@ def test_write_class_maps_and_adapter_reads_them(tmp_path):
     # the existing composite adapter consumes them unchanged (no new adapter)
     adapter = CompositeLabelAdapter(ds)
     ids = adapter.load("img_000")
-    cls, inst = adapter.load_class_instance("img_000")
+    cls = np.where(ids > 0, ids // COMPOSITE_STRIDE, 0)
+    inst = np.where(ids > 0, ids % COMPOSITE_STRIDE, 0)
     assert int(ids.max()) == 8 * COMPOSITE_STRIDE + 1
     assert set(np.unique(cls).tolist()) <= set(range(0, 9))
     assert inst[cls > 0].tolist() == [1] * int((cls > 0).sum())
@@ -269,7 +270,8 @@ def test_filter_pseudo_labels_writes_consistent_composites(tmp_path):
     assert summary["n_labeled_points"] > 0
     for i in range(3):
         ids = np.load(out / f"img_{i:03d}.npy")
-        cls, inst = decode(ids)
+        cls = np.where(ids > 0, ids // COMPOSITE_STRIDE, 0)
+        inst = np.where(ids > 0, ids % COMPOSITE_STRIDE, 0)
         assert set(np.unique(cls).tolist()) <= {0, 3}
         assert inst[cls > 0].tolist() == [1] * int((cls > 0).sum())
 

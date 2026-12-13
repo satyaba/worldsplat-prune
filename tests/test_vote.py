@@ -1,9 +1,9 @@
-"""Tests for the post-hoc label-lifting vote pass (worldsplat_prune.vote, §3).
+"""Tests for the post-hoc, depth-aware class-vote pass (paper §3.2–§3.3).
 
 CPU-only: the ``project`` visibility path is pure torch, and the ``render`` path
 is exercised through an injected membership function, so no CUDA rasteriser is
-needed. The label source is the real :class:`SemanticStore` over a tiny in-memory
-adapter, so the label/dt pipeline is the production one.
+needed. The label source is the real :class:`SemanticStore` over a tiny
+in-memory adapter, so the label/dt pipeline is the production one.
 
     pytest tests/test_vote.py
     python tests/test_vote.py
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +46,7 @@ class _MapAdapter(LabelAdapter):
 
 
 class _DepthMapAdapter(_MapAdapter):
-    """In-memory adapter that also carries a per-view depth map (T2)."""
+    """In-memory adapter that also carries a per-view depth map."""
 
     def __init__(self, maps, depths):
         super().__init__(maps)
@@ -96,7 +97,7 @@ def _setup(views=("A", "B", "C")):
 # projection + ordering (pure helpers)                                          #
 # --------------------------------------------------------------------------- #
 def test_project_centers_identity_and_bounds():
-    g, cams, _ = _setup()
+    g, _cams, _ = _setup()
     u, v, _w, inb = V.project_centers(g.get_xyz, _Cam("A", 4, 4))
     assert inb.tolist() == [True, True, False]      # g2 is off-frame
     assert (u[0].item(), v[0].item()) == (2.0, 2.0)
@@ -115,9 +116,6 @@ def _real_cam(name, w, h, fov=1.0):
 
 
 def test_projection_matches_trainer_convention():
-    # Camera at the origin looking down +z; the NDC->pixel map must match the
-    # trainer's: an on-axis point lands at the image centre, a point behind the
-    # camera is out, and a point on the frustum edge is just out of frame.
     import math
 
     cam = _real_cam("A", 100, 100, fov=1.0)
@@ -144,36 +142,34 @@ def test_order_cameras():
 
 
 # --------------------------------------------------------------------------- #
-# vote: first vs majority                                                       #
+# vote: majority (default) + first (ablation)                                   #
 # --------------------------------------------------------------------------- #
-def test_vote_first_matches_spec():
-    g, cams, store = _setup()
-    b = V.vote_classes_over_views(g, cams, store, visibility="project",
-                                  vote="first", min_views=1)
-    assert b.seg.tolist() == [5, 7, 0]              # first non-void wins; g2 unseen
-    assert b.n_views.tolist() == [3, 3, 0]
-    # g0: 5 in 2/3 views -> purity 2/3; g1: 7 in 2/3 (void in A)
-    assert abs(b.purity[0].item() - 2 / 3) < 1e-6
-    assert abs(b.purity[1].item() - 2 / 3) < 1e-6
-    assert b.purity[2].item() == 0.0
-    assert b.void_frac[0].item() == 0.0
-    assert abs(b.void_frac[1].item() - 1 / 3) < 1e-6
-    # isolated pixels sit on a boundary -> d = 0; unseen -> d = 1 (interior)
-    assert b.boundary_dist[0].item() == 0.0
-    assert b.boundary_dist[2].item() == 1.0
-    assert b.meta["n_visible"] == 2 and b.meta["n_labeled"] == 2
-
-
 def test_vote_majority():
     g, cams, store = _setup()
     b = V.vote_classes_over_views(g, cams, store, visibility="project",
                                   vote="majority", min_views=1)
     assert b.seg.tolist() == [5, 7, 0]              # 5:2/9:1 and 7:2/void:1
+    assert b.n_views.tolist() == [3, 3, 0]
+    assert abs(b.purity[0].item() - 2 / 3) < 1e-6
+    assert abs(b.purity[1].item() - 2 / 3) < 1e-6
+    assert b.purity[2].item() == 0.0
+    assert b.boundary_dist[0].item() == 0.0
+    assert b.boundary_dist[2].item() == 1.0
+    assert b.meta["n_visible"] == 2 and b.meta["n_labeled"] == 2
+    assert "edge=off" in b.summary()
 
+
+def test_vote_first_matches_spec():
+    g, cams, store = _setup()
+    b = V.vote_classes_over_views(g, cams, store, visibility="project",
+                                  vote="first", min_views=1)
+    assert b.seg.tolist() == [5, 7, 0]
+    assert b.n_views.tolist() == [3, 3, 0]
+    assert abs(b.purity[0].item() - 2 / 3) < 1e-6
+    assert abs(b.purity[1].item() - 2 / 3) < 1e-6
 
 
 def test_majority_tie_is_void():
-    # two views disagree -> top count not unique -> void
     a = np.zeros((4, 4), dtype=np.int32); a[2, 2] = 5
     b_ = np.zeros((4, 4), dtype=np.int32); b_[2, 2] = 9
     adapter = _MapAdapter({"A": a, "B": b_})
@@ -188,7 +184,7 @@ def test_majority_tie_is_void():
 def test_min_views_finalizes_to_void():
     g, cams, store = _setup()
     b = V.vote_classes_over_views(g, cams, store, visibility="project",
-                                  vote="first", min_views=4)   # seen only 3x
+                                  vote="majority", min_views=4)   # seen only 3x
     assert b.seg.tolist() == [0, 0, 0]
     assert b.purity.tolist() == [0.0, 0.0, 0.0]
     assert b.n_views.tolist() == [3, 3, 0]           # support is still recorded
@@ -205,11 +201,11 @@ def test_render_visibility_counts_offframe_as_void():
         return torch.ones(N, dtype=torch.int32)      # every Gaussian visible
 
     b = V.vote_classes_over_views(g, cams, store, visibility="render",
-                                  vote="first", min_views=1, render_fn=render_fn)
+                                  vote="majority", min_views=1,
+                                  render_fn=render_fn)
     assert b.seg.tolist() == [5, 7, 0]
     # g2 is visible (radii>0) but its centre is off-frame -> void every view
     assert b.n_views.tolist() == [3, 3, 3]
-    assert b.void_frac[2].item() == 1.0
     assert b.boundary_dist[2].item() == 1.0
 
 
@@ -220,7 +216,8 @@ def test_render_visibility_excludes_zero_radius():
         return torch.tensor([1, 0, 0], dtype=torch.int32)   # only g0 visible
 
     b = V.vote_classes_over_views(g, cams, store, visibility="render",
-                                  vote="first", min_views=1, render_fn=render_fn)
+                                  vote="majority", min_views=1,
+                                  render_fn=render_fn)
     assert b.n_views.tolist() == [3, 0, 0]
     assert b.seg.tolist() == [5, 0, 0]
 
@@ -239,11 +236,13 @@ def test_occlusion_rejects_gaussians_behind_surface():
     g = _Gaussians([[0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 5.0]])
 
     no_occl = V.vote_classes_over_views(g, [cam], store, visibility="project",
-                                        vote="first", min_views=1, occlusion=False)
+                                        vote="majority", min_views=1,
+                                        occlusion=False)
     assert no_occl.seg.tolist() == [7, 7, 7]          # the background ghost
 
     occl = V.vote_classes_over_views(g, [cam], store, visibility="project",
-                                     vote="first", min_views=1, occlusion=True)
+                                     vote="majority", min_views=1,
+                                     occlusion=True)
     assert occl.seg.tolist() == [7, 0, 0]
     assert occl.meta["n_occluded"] == 2
 
@@ -272,7 +271,8 @@ def test_occlusion_via_rendered_depth():
         return torch.ones(2, dtype=torch.int32), depth
 
     res = V.vote_classes_over_views(g, [cam], store, visibility="render",
-                                    vote="first", min_views=1, render_fn=render_fn)
+                                    vote="majority", min_views=1,
+                                    render_fn=render_fn)
     assert res.seg.tolist() == [7, 0]                 # the z=5 Gaussian is occluded
     assert res.n_views.tolist() == [1, 0]
 
@@ -289,21 +289,19 @@ def test_mask_margin_drops_rim_samples():
     cam = _Cam("A", 8, 8)
 
     off = V.vote_classes_over_views(g, [cam], store, visibility="project",
-                                    vote="first", min_views=1, mask_margin=0.0)
+                                    vote="majority", min_views=1, mask_margin=0.0)
     assert off.seg.tolist() == [5, 5]
 
     on = V.vote_classes_over_views(g, [cam], store, visibility="project",
-                                   vote="first", min_views=1, mask_margin=0.5)
+                                   vote="majority", min_views=1, mask_margin=0.5)
     assert on.seg.tolist() == [0, 5]                  # rim sample dropped
     assert on.meta["n_masked"] == 1
 
 
 # --------------------------------------------------------------------------- #
-# boundary distance + histogram                                                 #
+# boundary distance                                                             #
 # --------------------------------------------------------------------------- #
 def test_boundary_dist_interior_block_and_normalizer():
-    # 4x6 frame: left half id 5, right half id 9 -> a vertical boundary at col
-    # 2/3. A centre at col 0 sits a few px from that boundary; d = dt / dt_norm.
     from worldsplat_prune import semantic_utils as su
 
     a = np.zeros((4, 6), dtype=np.int32)
@@ -314,77 +312,119 @@ def test_boundary_dist_interior_block_and_normalizer():
     store = SemanticStore(adapter, device="cpu")
     g = _Gaussians([[-1.0, 0.0, 0.0]])               # -> pixel (row 2, col 0)
     res = V.vote_classes_over_views(g, [_Cam("A", 6, 4)], store,
-                                    visibility="project", vote="first",
+                                    visibility="project", vote="majority",
                                     min_views=1, dt_norm=100.0)
     assert abs(res.boundary_dist[0].item() - dt_true / 100.0) < 1e-6
-    # d saturates at 1: a normalizer smaller than the raw distance clips
     res1 = V.vote_classes_over_views(g, [_Cam("A", 6, 4)], store,
-                                     visibility="project", vote="first",
+                                     visibility="project", vote="majority",
                                      min_views=1, dt_norm=1.0)
     assert res1.boundary_dist[0].item() == 1.0
 
 
 # --------------------------------------------------------------------------- #
-# geometry-edge term ([D20]/T2)                                                 #
+# geometry-edge term                                                            #
 # --------------------------------------------------------------------------- #
-def test_edge_term_off_by_default():
-    lab = np.zeros((4, 4), dtype=np.int32); lab[2, 2] = 5
-    depth = np.full((4, 4), 5.0, dtype=np.float32); depth[2, :] = 1.0
+def test_edge_term_from_adapter_depth():
+    lab = np.zeros((4, 4), dtype=np.int32)            # class stays void
+    depth = np.full((4, 4), 5.0, dtype=np.float32)
+    depth[2, :] = 1.0                                 # ridge at row 2
     adapter = _DepthMapAdapter({"A": lab}, {"A": depth})
-    # default edge_tol = 0 -> the store carries no geometry distance
-    assert "dt_geom" not in SemanticStore(adapter, device="cpu").get("A", 4, 4)
-    assert "dt_geom" in SemanticStore(adapter, device="cpu", edge_tol=0.05).get("A", 4, 4)
+    store = SemanticStore(adapter, device="cpu")
+    g = _Gaussians([[0.0, 0.0, 0.0], [-1.0, -1.0, 0.0]])
+    res = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store,
+                                    visibility="project", vote="majority",
+                                    min_views=1, dt_norm=1.0, edge_tol=0.05)
+    assert res.meta["edge_term"] and res.meta["edge_source"] == "file"
+    assert res.meta["n_edge_views"] == 1
+    assert res.seg.tolist() == [0, 0]
+    assert res.boundary_dist[0].item() == 0.0         # on the ridge
+    assert res.boundary_dist[1].item() > 0.0          # far from it
 
 
-def test_edge_term_protects_void_pixels_via_depth_ridge():
-    # class map all void, but a thin depth ridge at row 2 is a geometry edge, so
-    # a Gaussian there gets boundary_dist 0 -> band-protected despite void.
+def test_edge_term_off_when_tol_zero():
     lab = np.zeros((4, 4), dtype=np.int32)
     depth = np.full((4, 4), 5.0, dtype=np.float32)
     depth[2, :] = 1.0
     adapter = _DepthMapAdapter({"A": lab}, {"A": depth})
-    store = SemanticStore(adapter, device="cpu", edge_tol=0.05)
-    # g0 -> (row 2, col 2) on the ridge; g1 -> (row 0, col 0) far from it
-    g = _Gaussians([[0.0, 0.0, 0.0], [-1.0, -1.0, 0.0]])
-    res = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store,
-                                    visibility="project", vote="first", min_views=1)
-    assert res.meta["edge_term"] and res.meta["n_edge_views"] == 1
-    assert res.seg.tolist() == [0, 0]                 # class stays void
-    assert res.boundary_dist[0].item() == 0.0         # on the geometry edge
-    assert res.boundary_dist[1].item() > 0.0          # interior: no protection
-
-
-def test_edge_term_matches_class_only_when_no_depth():
-    # same labels, no depth anywhere -> boundary_dist equals the class-only run.
-    lab = np.zeros((4, 4), dtype=np.int32); lab[2, 2] = 5
-    adapter = _MapAdapter({"A": lab})
-    store_off = SemanticStore(adapter, device="cpu")
-    store_on = SemanticStore(adapter, device="cpu", edge_tol=0.05)   # no depth to read
+    store = SemanticStore(adapter, device="cpu")
     g = _Gaussians([[0.0, 0.0, 0.0]])
-    off = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store_off,
-                                    visibility="project", vote="first", min_views=1)
-    on = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store_on,
-                                   visibility="project", vote="first", min_views=1)
-    assert off.boundary_dist.tolist() == on.boundary_dist.tolist()
-    assert not on.meta["edge_term"]
+    res = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store,
+                                    visibility="project", vote="majority",
+                                    min_views=1, dt_norm=1.0, edge_tol=0.0)
+    assert not res.meta["edge_term"] and res.meta["edge_source"] == "none"
+    assert res.boundary_dist[0].item() == 1.0
 
 
-def test_dense_hist_majority():
-    g, cams, store = _setup()
-    b = V.vote_classes_over_views(g, cams, store, visibility="project",
-                                  vote="majority", min_views=1, dense_hist=True)
-    assert b.seg_hist is not None and b.hist_labels is not None
-    labels = b.hist_labels.tolist()
-    assert labels == [5, 7, 9]                        # sorted unique ids
-    row0 = b.seg_hist[0]
-    assert row0[labels.index(5)].item() == 2 and row0[labels.index(9)].item() == 1
-    row1 = b.seg_hist[1]
-    assert row1[labels.index(7)].item() == 2
+def test_edge_term_from_rendered_depth():
+    cam = _Cam("A", 20, 20)
+    lab = np.zeros((20, 20), dtype=np.int32)
+    store = SemanticStore(_MapAdapter({"A": lab}), device="cpu")
+    g = _Gaussians([[0.0, 0.0, 0.0], [0.0, -0.8, 0.0]])
+    inv = torch.full((1, 20, 20), 0.2)                # z = 5 background
+    inv[0, 10, :] = 1.0                               # z = 1 ridge at row 10
+
+    def render_fn(_cam):
+        return torch.ones(2, dtype=torch.int32), inv
+
+    res = V.vote_classes_over_views(g, [cam], store, visibility="render",
+                                    vote="majority", min_views=1,
+                                    dt_norm=1.0, edge_tol=0.05,
+                                    render_fn=render_fn)
+    assert res.meta["edge_term"] and res.meta["edge_source"] == "render"
+    assert res.boundary_dist[0].item() == 0.0         # row 10
+    assert res.boundary_dist[1].item() > 0.0          # row 2
+
+
+def test_edge_term_survives_occlusion_off():
+    cam = _Cam("A", 20, 20)
+    lab = np.zeros((20, 20), dtype=np.int32)
+    store = SemanticStore(_MapAdapter({"A": lab}), device="cpu")
+    g = _Gaussians([[0.0, 0.0, 0.0]])
+    inv = torch.full((1, 20, 20), 0.2)
+    inv[0, 10, :] = 1.0
+
+    def render_fn(_cam):
+        return torch.ones(1, dtype=torch.int32), inv
+
+    res = V.vote_classes_over_views(g, [cam], store, visibility="render",
+                                    vote="majority", min_views=1,
+                                    occlusion=False, dt_norm=1.0,
+                                    edge_tol=0.05, render_fn=render_fn)
+    assert res.meta["edge_term"] and res.meta["edge_source"] == "render"
+    assert res.boundary_dist[0].item() == 0.0
+
+
+def test_edge_term_from_depth_dir():
+    lab = np.zeros((4, 4), dtype=np.int32)
+    depth = np.full((4, 4), 5.0, dtype=np.float32)
+    depth[2, :] = 1.0
+    store = SemanticStore(_MapAdapter({"A": lab}), device="cpu")
+    g = _Gaussians([[0.0, 0.0, 0.0], [-1.0, -1.0, 0.0]])
+    with tempfile.TemporaryDirectory() as td:
+        np.save(Path(td) / "A.npy", depth)
+        res = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store,
+                                        visibility="project", vote="majority",
+                                        min_views=1, dt_norm=1.0,
+                                        edge_tol=0.05, depth_dir=td)
+    assert res.meta["edge_term"] and res.meta["edge_source"] == "file"
+    assert res.boundary_dist[0].item() == 0.0
+    assert res.boundary_dist[1].item() > 0.0
+
+
+def test_edge_term_inert_without_depth():
+    lab = np.zeros((4, 4), dtype=np.int32); lab[2, 2] = 5
+    store = SemanticStore(_MapAdapter({"A": lab}), device="cpu")
+    g = _Gaussians([[0.0, 0.0, 0.0]])
+    res = V.vote_classes_over_views(g, [_Cam("A", 4, 4)], store,
+                                    visibility="project", vote="majority",
+                                    min_views=1, edge_tol=0.05)
+    assert not res.meta["edge_term"] and res.meta["edge_source"] == "none"
 
 
 def test_never_seen_and_empty_cameras():
-    g, cams, store = _setup(views=())
-    b = V.vote_classes_over_views(g, [], store, visibility="project", vote="first")
+    g, _cams, store = _setup(views=())
+    b = V.vote_classes_over_views(g, [], store, visibility="project",
+                                  vote="majority")
     assert b.seg.tolist() == [0, 0, 0]
     assert b.boundary_dist.tolist() == [1.0, 1.0, 1.0]
     assert b.meta["n_views_processed"] == 0

@@ -120,7 +120,7 @@ def get_combined_args(parser : ArgumentParser):
 
     # Keep every parser key present (None where the CLI left it unset), then let
     # cfg_args fill the ones the CLI did not set. This avoids attributes missing
-    # from the merged Namespace (e.g. --min_seg_area / --target).
+    # from the merged Namespace (e.g. --label_adapter / --depth_dir).
     merged_dict = vars(args_cmdline).copy()
     for k, v in vars(args_cfgfile).items():
         if k not in merged_dict or merged_dict[k] is None:

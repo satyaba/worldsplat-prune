@@ -36,7 +36,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from ..segment_sam2 import IMAGE_EXTS
+from ..semantic_utils import IMAGE_EXTS
 
 
 def _image_list(images_dir: Path) -> list:

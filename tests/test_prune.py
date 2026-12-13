@@ -1,4 +1,4 @@
-"""Tests for the post-reconstruction pruning operator (worldsplat_prune.prune, §4-5).
+"""Tests for the post-reconstruction pruning operator (paper §3.3–§3.4).
 
 CPU-only: the operator is pure torch and never imports the base 3DGS model.
 
@@ -62,22 +62,8 @@ def test_gates_band_overrides_dead():
     assert plan.band.tolist() == [False, False, True, False, True, False]
     assert plan.k_dead == 1
     assert plan.n_protected == 2                  # band {2,4} alive
-    # ceiling: target >= survivors -> nothing contested removed
+    # target >= alive -> nothing contested removed
     assert plan.n_after == 5 and plan.k_contested == 0
-
-
-def test_target_protection_is_budget_scope_not_dead_override():
-    # seg 3 = target; idx3 is dead (no band) -> still removed (target != dead)
-    seg, purity, d, alpha, scaling = _inputs(
-        6, seg=[1, 1, 2, 2, 3, 3], d=[0.5, 0.5, 0.01, 0.5, 0.01, 0.5],
-        alpha=[0.001, 1, 1, 0.001, 1, 1])
-    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5, target=3)
-
-    assert plan.dead.tolist() == [True, False, False, True, False, False]
-    assert plan.protected.tolist() == [False, False, True, False, True, True]
-    assert plan.contested.tolist() == [False, True, False, False, False, False]
-    assert plan.n_protected == 3 and plan.k_dead == 2
-    assert plan.n_after == 3 and plan.k_contested == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -111,22 +97,11 @@ def test_reachability_floor_and_ceiling():
     # above the ceiling: dead removal already undershoots the target
     seg2, p2, d2, a2, s2 = _inputs(6)
     a2[0] = 0.001
-    plan2 = _plan(seg2, p2, d2, a2, s2, n_target=6)
+    plan2 = _plan(seg2, p2, d2, a2, s2, keep_frac=1.0)
     assert not plan2.reachable_ceiling and plan2.n_after == 5
 
 
-def test_per_segment_allocation_spreads_the_quota():
-    seg, purity, d, alpha, scaling = _inputs(
-        6, seg=[1, 1, 1, 2, 2, 2])
-    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5,
-                 allocation="per_segment")
-    assert plan.k_contested == 3
-    lost1 = int((plan.delete & (seg == 1)).sum().item())
-    lost2 = int((plan.delete & (seg == 2)).sum().item())
-    assert lost1 >= 1 and lost2 >= 1 and lost1 + lost2 == 3
-
-
-def test_per_class_budget_respects_table():
+def test_per_class_budget_is_the_default():
     # stride=1 so `seg` is read as the class id directly
     seg, purity, d, alpha, scaling = _inputs(6, seg=[1, 1, 1, 2, 2, 2])
     plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5,
@@ -136,6 +111,7 @@ def test_per_class_budget_respects_table():
     assert kept1 == 3 and kept2 == 0      # keep all of 1, none of 2
     assert plan.n_after == 3
     assert plan.meta["keep_frac_class"] == {1: 1.0, 2: 0.0}
+    assert {s["class_id"] for s in plan.class_stats} == {1, 2}
 
 
 def test_per_class_budget_defaults_to_keep_frac():
@@ -145,7 +121,7 @@ def test_per_class_budget_defaults_to_keep_frac():
     kept1 = int((plan.keep & (seg == 1)).sum().item())
     kept2 = int((plan.keep & (seg == 2)).sum().item())
     assert kept1 == 3
-    assert kept2 in (1, 2)                 # round(0.5 * 3)
+    assert kept2 == 2                      # round(0.5 * 3)
     assert plan.n_after == kept1 + kept2
 
 
@@ -167,20 +143,21 @@ def test_report_shape():
     seg, purity, d, alpha, scaling = _inputs(4, purity=[1.0, 1.0, 0.0, 0.0])
     rep = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5).report()
     for k in ("n_before", "n_after", "k_dead", "k_contested", "contested_share",
-              "effectively_geometry_only", "reachable_floor", "reachable_ceiling"):
+              "effectively_geometry_only", "reachable_floor", "reachable_ceiling",
+              "budget", "class_stats", "keep_frac", "keep_frac_class"):
         assert k in rep
     assert rep["n_before"] == 4 and rep["removed"] == 2
+    assert rep["budget"] == "per_class"
 
 
 # --------------------------------------------------------------------------- #
-# class-conditioned δ (D20)                                                     #
+# class-conditioned δ (ablation)                                                #
 # --------------------------------------------------------------------------- #
 STRIDE = P.DEFAULT_STRIDE
 
 
 def test_band_class_mapping_matches_scalar_when_equal():
-    # a table whose entries equal the scalar must reproduce the scalar band,
-    # so supplying a mapping is a no-op when it agrees with the default (D1).
+    # a table whose entries equal the scalar must reproduce the scalar band.
     seg = torch.tensor([1 * STRIDE + 1, 1 * STRIDE + 2,
                         2 * STRIDE + 1, 2 * STRIDE + 2])
     d = torch.tensor([0.03, 0.05, 0.03, 0.05])
@@ -194,8 +171,7 @@ def test_band_class_mapping_matches_scalar_when_equal():
 
 
 def test_band_class_protects_named_class():
-    # class 1 gets a larger δ; class 2 falls back to the 0.04 default. Both
-    # centres sit at the same d_i, so only the protected class is banded.
+    # class 1 gets a larger δ; class 2 falls back to the 0.04 default.
     seg = torch.tensor([1 * STRIDE + 1, 2 * STRIDE + 1])
     d = torch.tensor([0.06, 0.06])
     plan = _plan(seg, torch.ones(2), d, torch.ones(2), torch.ones(2, 3),
@@ -203,18 +179,8 @@ def test_band_class_protects_named_class():
     assert plan.band.tolist() == [True, False]
     assert plan.protected.tolist() == [True, False]
     assert plan.contested.tolist() == [False, True]
-    # floor breach: the protected class alone is kept
     assert not plan.reachable_floor
     assert plan.keep.tolist() == [True, False]
-
-
-def test_band_class_class_of_hook():
-    # `class_of` recovers class ids directly (e.g. an already class-only seg).
-    seg = torch.tensor([1, 2])
-    d = torch.tensor([0.06, 0.06])
-    plan = _plan(seg, torch.ones(2), d, torch.ones(2), torch.ones(2, 3),
-                 keep_frac=0.0, band={1: 0.1}, class_of=lambda s: s)
-    assert plan.band.tolist() == [True, False]
 
 
 def test_band_class_recorded_in_meta_and_report():

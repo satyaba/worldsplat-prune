@@ -1,21 +1,23 @@
-"""Post-reconstruction pruning driver: label → vote → prune → PLY (§3–5).
+"""Post-reconstruction pruning driver: label -> vote -> prune -> PLY.
 
-Loads an already-trained 3DGS model, lifts the per-view labels onto its Gaussians
-(:mod:`worldsplat_prune.vote`), plans a semantic-aware pruning pass
-(:mod:`worldsplat_prune.prune`) and writes a pruned PLY (plus the plan report) so
-:mod:`eval_worldsplat` can score it.
+Loads an already-trained 3DGS model, lifts the per-view SegFormer/UAVid classes
+onto its Gaussians (:mod:`worldsplat_prune.vote`), plans a semantic-aware pruning
+pass (:mod:`worldsplat_prune.prune`) and writes a pruned PLY (plus the plan
+report) so :mod:`eval_worldsplat` can score it.
 
-    # semantic arm: keep 50%
+    # semantic per-class budget + depth edge term (defaults)
     python prune_model.py -m <model_dir> --label_adapter composite \
-        --keep_frac 0.5 --out_dir <model_dir>/pruned_semantic
+        --keep_frac 0.5 --keep_frac_class 1:0.9 --keep_frac_class 2:0.4 \
+        --out_dir <model_dir>/pruned_semantic
 
-    # geometry-only control (no band, no purity)
+    # geometry-only control (no band, no purity, no edge term)
     python prune_model.py -m <model_dir> --label_adapter composite \
-        --keep_frac 0.5 --no_band --no_purity --out_dir <model_dir>/pruned_geom
+        --keep_frac 0.5 --no_band --no_purity --edge_tol 0 \
+        --out_dir <model_dir>/pruned_geom
 
     # structure bar
     python prune_model.py -m <model_dir> --label_adapter composite \
-        --keep_frac 0.5 --random --out_dir <model_dir>/pruned_random
+        --keep_frac 0.5 --random --edge_tol 0 --out_dir <model_dir>/pruned_random
 
     # plan only, no PLY
     python prune_model.py -m <model_dir> --label_adapter composite --dry_run
@@ -38,6 +40,7 @@ from utils.general_utils import safe_state
 
 from worldsplat_prune import export_lod
 from worldsplat_prune import prune as prune_mod
+from worldsplat_prune import semantic_utils as su
 from worldsplat_prune.datasets import get_adapter
 from worldsplat_prune.semantic_store import SemanticStore
 from worldsplat_prune.vote import vote_classes_over_views
@@ -72,7 +75,8 @@ def _subset_model(src: GaussianModel, keep: torch.Tensor) -> GaussianModel:
 
 
 def _default_tag(a) -> str:
-    kind = "random" if a.random else ("geom" if (a.no_band and a.no_purity) else "semantic")
+    kind = "random" if a.random else (
+        "geom" if (a.no_band and a.no_purity) else "semantic")
     return f"pruned_{kind}_k{a.keep_frac:g}"
 
 
@@ -81,7 +85,8 @@ def _resolve_band(a):
 
     ``--band_class`` tokens (``class:delta`` pairs and/or a JSON path) build the
     table; when unset — or empty — the scalar ``--band`` (default 0.04) is used,
-    so behaviour is unchanged ([D20] class-conditioned δ is opt-in).
+    so the scalar δ remains the method default and class-conditioned δ is an
+    ablation.
     """
     tokens = getattr(a, "band_class", None)
     if tokens:
@@ -137,7 +142,7 @@ def _load_scene_no_images(dataset, iteration):
 
 
 def load_and_vote(dataset, iteration, pipe, a):
-    """Load the frozen model and compute the vote bundle (§3).
+    """Load the frozen model and compute the vote bundle.
 
     Shared by the single-budget driver :func:`run` and the LOD-family exporter
     (:mod:`worldsplat_prune.export_lod`), so both plan from the *same* bundle —
@@ -157,10 +162,8 @@ def load_and_vote(dataset, iteration, pipe, a):
           f"{len(cams)} train cameras | extent {scene.cameras_extent:.3f}")
 
     adapter = get_adapter(a.label_adapter, dataset.source_path,
-                          {"label_dir": a.label_dir or None, "min_area": a.min_seg_area})
-    store = SemanticStore(adapter, device="cuda",
-                          edge_tol=getattr(a, "edge_tol", 0.0),
-                          edge_occlusion_only=getattr(a, "edge_occlusion_only", False))
+                          {"label_dir": a.label_dir or None})
+    store = SemanticStore(adapter, device="cuda")
     print(f"[prune] label adapter: {adapter.meta()}")
 
     bundle = vote_classes_over_views(
@@ -168,6 +171,10 @@ def load_and_vote(dataset, iteration, pipe, a):
         visibility=a.visibility, vote=a.vote, dt_norm=a.dt_norm,
         min_views=a.min_views, occlusion=not a.no_occlusion,
         depth_tol=a.depth_tol, mask_margin=a.mask_margin,
+        edge_tol=getattr(a, "edge_tol", su.DEFAULT_EDGE_TOL),
+        edge_abs_tol=getattr(a, "edge_abs_tol", su.DEFAULT_EDGE_ABS_TOL),
+        edge_occlusion_only=getattr(a, "edge_occlusion_only", False),
+        depth_dir=getattr(a, "depth_dir", None),
         camera_order="sorted", pipe=pipe)
     print("[prune] " + bundle.summary())
     return gaussians, scene, bundle
@@ -177,8 +184,8 @@ def _plan_kwargs(a) -> dict:
     """The operator kwargs shared by the single-budget run and the LOD family."""
     return dict(
         epsilon=a.epsilon, strength=a.strength, curve=a.curve,
-        use_band=(not a.no_band) and (not a.random), use_purity=(not a.no_purity),
-        allocation=a.allocation, target=a.target_, random_control=a.random,
+        use_band=(not a.no_band) and (not a.random),
+        use_purity=(not a.no_purity), random_control=a.random,
         seed=a.seed, band=_resolve_band(a),
         keep_frac_class=getattr(a, "keep_frac_class", None))
 
@@ -189,12 +196,12 @@ def run(dataset, iteration, pipe, a, out_dir=None) -> dict:
     plan = prune_mod.plan_pruning(
         gaussians.get_opacity, gaussians.get_scaling,
         boundary_dist=bundle.boundary_dist, seg=bundle.seg, purity=bundle.purity,
-        extent=scene.cameras_extent,
-        keep_frac=a.keep_frac, n_target=a.n_target, **_plan_kwargs(a))
+        extent=scene.cameras_extent, keep_frac=a.keep_frac, **_plan_kwargs(a))
 
     report = plan.report()
-    report["vote"] = {k: bundle.meta[k] for k in
+    report["vote"] = {k: bundle.meta.get(k) for k in
                       ("visibility", "vote", "occlusion", "min_views",
+                       "edge_term", "n_edge_views", "edge_source",
                        "n_visible", "n_labeled", "mean_purity")}
     print(f"[prune] plan: {report}")
 
@@ -234,31 +241,38 @@ if __name__ == "__main__":
                              "multi-thousand-view scenes")
     # label source
     parser.add_argument("--label_adapter", default=None, type=str,
-                        help="worldsplat_prune/datasets adapter (e.g. composite)")
+                        help="worldsplat_prune/datasets adapter (default: composite)")
     parser.add_argument("--label_dir", default=None, type=str)
-    parser.add_argument("--min_seg_area", default=None, type=int)
-    # vote pass (§3)
-    parser.add_argument("--visibility", default=None, type=str, choices=["render", "project"])
-    parser.add_argument("--vote", default=None, type=str, choices=["first", "majority"])
+    # vote pass
+    parser.add_argument("--visibility", default=None, type=str,
+                        choices=["render", "project"])
+    parser.add_argument("--vote", default=None, type=str,
+                        choices=["first", "majority"])
     parser.add_argument("--dt_norm", default=None, type=float)
     parser.add_argument("--min_views", default=None, type=int)
     parser.add_argument("--no_occlusion", action="store_true")
     parser.add_argument("--depth_tol", default=None, type=float)
     parser.add_argument("--mask_margin", default=None, type=float)
-    # geometry edge term ([D20]/T2): needs adapter depth; off by default
+    # depth / geometry-edge term
     parser.add_argument("--edge_tol", default=None, type=float,
                         help="relative depth-discontinuity threshold for the "
-                             "geometry edge term (0 = off); needs adapter depth")
+                             "geometry edge term (0 = off; default 0.05)")
+    parser.add_argument("--edge_abs_tol", default=None, type=float,
+                        help="absolute depth-discontinuity floor (default 0.02)")
     parser.add_argument("--edge_occlusion_only", action="store_true",
                         help="mark only the near side of depth jumps (occlusion edges)")
-    # pruning (§4-5)
-    parser.add_argument("--keep_frac", default=0.5, type=float)
-    parser.add_argument("--n_target", default=None, type=int)
+    parser.add_argument("--depth_dir", default=None, type=str,
+                        help="per-view depth directory (npy/png/tif); overrides "
+                             "rendered depth for the edge term")
+    # pruning
+    parser.add_argument("--keep_frac", default=prune_mod.DEFAULT_KEEP_FRAC,
+                        type=float,
+                        help="default per-class retention fraction f_0")
     parser.add_argument("--keep_frac_class", default=None, action="append",
                         metavar="CLASS:FRAC",
-                        help="per-class keep fraction (repeatable 'class:frac' "
-                             "pairs and/or a JSON path); unspecified classes use "
-                             "--keep_frac")
+                        help="per-class retention fraction (repeatable "
+                             "'class:frac' pairs and/or a JSON path); unlisted "
+                             "classes use --keep_frac")
     parser.add_argument("--band", default=None, type=float)
     parser.add_argument("--band_class", default=None, action="append",
                         metavar="CLASS:DELTA",
@@ -269,17 +283,13 @@ if __name__ == "__main__":
     parser.add_argument("--curve", default=None, type=float)
     parser.add_argument("--no_band", action="store_true")
     parser.add_argument("--no_purity", action="store_true")
-    parser.add_argument("--allocation", default=None, type=str,
-                        choices=["global", "per_segment"])
-    parser.add_argument("--target", default=None, type=int,
-                        help="consistent instance id to keep whole (mode b)")
     parser.add_argument("--random", action="store_true",
-                        help="random structure bar (random allocation; band protect off)")
+                        help="random structure bar (random score; band protect off)")
     parser.add_argument("--seed", default=0, type=int)
     # output
     parser.add_argument("--out_dir", default=None, type=str)
     parser.add_argument("--export_family", action="store_true",
-                        help="write a LOD family (all --budgets) + lod_manifest.json (C3)")
+                        help="write a LOD family (all --budgets) + lod_manifest.json")
     parser.add_argument("--budgets", default=None, type=str,
                         help="comma-separated keep fractions for --export_family "
                              "(default 0.25,0.5,0.75)")
@@ -295,15 +305,13 @@ if __name__ == "__main__":
             setattr(args, name, val)
         return getattr(args, name)
 
-    _d("visibility", "render"); _d("vote", "first"); _d("dt_norm", 100.0)
+    _d("visibility", "render"); _d("vote", "majority"); _d("dt_norm", 100.0)
     _d("min_views", 3); _d("depth_tol", 0.02); _d("mask_margin", 0.0)
-    _d("edge_tol", 0.0)
+    _d("edge_tol", su.DEFAULT_EDGE_TOL)
+    _d("edge_abs_tol", su.DEFAULT_EDGE_ABS_TOL)
     _d("band", prune_mod.DEFAULT_BAND); _d("epsilon", prune_mod.DEFAULT_EPSILON)
     _d("strength", prune_mod.DEFAULT_STRENGTH); _d("curve", prune_mod.DEFAULT_CURVE)
-    _d("allocation", "global")
-    args.label_adapter = args.label_adapter or "replica"
-    args.min_seg_area = args.min_seg_area or 0
-    args.target_ = args.target
+    args.label_adapter = args.label_adapter or "composite"
     args.keep_frac_class = prune_mod.parse_band_class(args.keep_frac_class) or None
 
     safe_state(args.quiet)

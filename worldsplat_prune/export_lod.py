@@ -1,8 +1,8 @@
 """LOD-family export (C3, spec §6) — one frozen asset → N budget-matched PLYs.
 
 The budget-controllable "semantic LoD" family is the same post-reconstruction
-pipeline run at several *global* budgets. Instead of re-loading and re-voting per
-budget, this module runs the heavy path **once** (load + §3 vote, via
+pipeline run at several budget fractions. Instead of re-loading and re-voting per
+budget, this module runs the heavy path **once** (load + vote, via
 :func:`prune_model.load_and_vote`), plans one
 :class:`~worldsplat_prune.prune.PrunePlan` per budget, and writes each plan as a
 standalone model directory plus a single deterministic manifest::
@@ -17,9 +17,11 @@ standalone model directory plus a single deterministic manifest::
 
 Every ``lod_<frac>/`` directory is a valid model dir, so the family is directly
 scorable through ``eval_worldsplat`` / ``experiments.metrics`` without any
-re-planning. The operator is **never forked**: budgets only change ``keep_frac``
-on the shared :func:`worldsplat_prune.prune.plan_pruning` call, and the subset/
-save path is the driver's own.
+re-planning. The operator is **never forked**: budgets only change the default
+fraction ``keep_frac`` on the shared
+:func:`worldsplat_prune.prune.plan_pruning` call (an explicit
+``keep_frac_class`` table stays absolute), and the subset/save path is the
+driver's own.
 
 The planning, histogram and manifest halves are pure ``torch`` and CPU-testable
 (``tests/test_export_lod.py``); only :func:`export_lod_family` touches the model.
@@ -61,8 +63,10 @@ def plan_lod_family(alpha, scaling, *, boundary_dist, seg, purity, extent,
     """Plan one :class:`PrunePlan` per budget from a single vote bundle (pure).
 
     ``plan_kwargs`` are the ordinary :func:`plan_pruning` switches (``band``,
-    ``strength``, ``use_band``, ``allocation``, ``seed``, …); only ``keep_frac``
-    varies per budget. Returns ``[(budget, plan), …]`` in ``budgets`` order.
+    ``strength``, ``use_band``, ``keep_frac_class``, ``seed``, …); the default
+    fraction ``keep_frac`` varies per budget, while an explicit
+    ``keep_frac_class`` table stays absolute. Returns ``[(budget, plan), …]``
+    in ``budgets`` order.
     """
     return [(float(b), plan_pruning(
                 alpha, scaling, boundary_dist=boundary_dist, seg=seg,
@@ -160,8 +164,9 @@ def export_lod_family(dataset, iteration, pipe, a, *, out_dir,
         family, base_model=dataset.model_path, iteration=it, n_before=n_before,
         extent=scene.cameras_extent, band=band_scalar, band_class=band_class,
         seg=bundle.seg,
-        vote_meta={k: bundle.meta[k] for k in
+        vote_meta={k: bundle.meta.get(k) for k in
                    ("visibility", "vote", "occlusion", "min_views",
+                    "edge_term", "n_edge_views", "edge_source",
                     "n_visible", "n_labeled", "mean_purity")})
 
     if a.dry_run:

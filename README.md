@@ -1,26 +1,25 @@
 # WorldSplat-Prune — post-reconstruction, semantic-aware Gaussian pruning
 
 This project builds on [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting)
-(Inria GRAPHDECO). **WorldSplat-Prune** is a *post-reconstruction, training-free*
-method: given an **already-trained** 3DGS model, it removes Gaussians to meet a
-real-time render budget while preserving the scene's **semantic structure**, so
-the pruned asset is a budget-controllable **Level-of-Detail (LoD)** product for
-large-scale urban scenes. Per-view **classes** are lifted onto the Gaussians by
-projection/voting; a **bounded-confidence, boundary-protecting** operator selects
-what to prune, and a **class-conditioned budget** (the *semantic budget*) spends
-the quota per class.
+(Inria GRAPHDECO). **WorldSplat-Prune** is a *post-reconstruction, training-free* method: given an
+**already-trained** 3DGS model, it removes Gaussians to meet a **per-class
+retention budget** while preserving the scene's semantic structure. Per-view
+**classes** are lifted onto the Gaussians with a **depth-aware class vote**
+(occlusion filter + depth-edge protection); a band/dead/score
+operator selects what to prune, and the budget is enforced **per semantic
+class** (`building: 0.9`, `road: 0.5`, …).
 
 The benchmark is **GauU-Scene** (real, drone-captured, oblique urban scenes with
 pre-trained **CityGaussianV2** models — we prune, we do not train), with
-**class-only** labels from a **SegFormer** segmenter trained on **UAVid**. The
-two headline contributions are **C1** (the training-free pruning operator) and
-**C3** (the semantic budget).
+**class-only** labels from a **SegFormer** segmenter trained on **UAVid**.
 
-- Design spec: [`docs/worldsplat_prune_spec.md`](docs/worldsplat_prune_spec.md)
-- Dataset prep & registry (GauU + UAVid; fallbacks): [`docs/datasets.md`](docs/datasets.md)
+- Method + implementation notes: [`docs/worldsplat_prune_spec.md`](docs/worldsplat_prune_spec.md)
+- Dataset prep & registry (GauU + UAVid): [`docs/datasets.md`](docs/datasets.md)
 - Implementation handoff: [`docs/tasks/gauu_uavid_implementation.md`](docs/tasks/gauu_uavid_implementation.md)
 - Experiment harness (baselines, ablations, metrics): [`experiments/README.md`](experiments/README.md)
-- Colab drivers: [`Run_Experiments.ipynb`](Run_Experiments.ipynb) (train/eval), [`Prepare_Datasets.ipynb`](Prepare_Datasets.ipynb) (prep)
+- Colab drivers: [`Run_Experiments.ipynb`](Run_Experiments.ipynb) (train/eval),
+  [`Ingest_GauU.ipynb`](Ingest_GauU.ipynb) (GauU ingestion),
+  [`Train_UAVid_SegFormer.ipynb`](Train_UAVid_SegFormer.ipynb) (segmenter)
 
 ## Relationship to upstream
 

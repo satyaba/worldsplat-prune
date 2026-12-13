@@ -8,17 +8,18 @@ args); :mod:`experiments.runner` says *how* to prepare and launch it. Add a
     python -m experiments.runs --list
     python -m experiments.runs --run base_30k
     python -m experiments.runs --all
+    python -m experiments.runs --list-prune
 
 Dataset layout assumed under ``$HOME_DIR/Dataset/<dataset>``::
 
-    <dataset>/images          # RGB (rgb_<N>.png for Replica)
+    <dataset>/images          # RGB frames
     <dataset>/sparse/0/*.bin  # COLMAP
-    <dataset>/semantic_class  # uint8 class-id PNGs (band/interior eval)
+    <dataset>/semantic_composite  # class-only composite maps (SegFormer/UAVid)
+    <dataset>/depths          # optional depth maps for the edge term
 
-The local method id is ``worldsplat`` (this checkout). The training-time
-density-control components of the old SGDC line have been removed. This module
-holds two manifests: :data:`RUNS` (the training baselines) and
-:data:`PRUNE_RUNS` (the post-reconstruction pruning-ablation arms of §4–5).
+The local method id is ``worldsplat`` (this checkout). This module holds two
+manifests: :data:`RUNS` (the training baselines) and :data:`PRUNE_RUNS` (the
+post-reconstruction pruning-ablation arms of the paper method).
 """
 
 from __future__ import annotations
@@ -98,21 +99,32 @@ def sanity_runs() -> List[RunSpec]:
 
 
 # --------------------------------------------------------------------------- #
-# PRUNE_RUNS — post-reconstruction pruning abalations (§4-5)
+# PRUNE_RUNS — post-reconstruction pruning ablations (paper §3)
 # --------------------------------------------------------------------------- #
 # Each spec is one pruning pass over a *trained* base model at
-# ``<home>/output/<base>``. The arms are the control matrix (§5.2):
-#   semantic  band protect + purity confidence            (the candidate)
-#   geometry  neither (geometry-only score, no band)      (the control)
-#   random    random allocation, band off                 (structure bar)
-#   noband    confidence, no band protect                 (ablation)
-#   seg       per-segment allocation                      (ablation, §7.3)
-# Every arm at a given (keep_frac, seed) yields the same Gaussian count, so rows
-# are matched. Scored through the same eval_worldsplat path (metrics.py).
-PRUNE_ARMS = ("semantic", "geometry", "random", "noband", "seg")
+# ``<home>/output/<base>``. The arms are:
+#   semantic   band + purity + edge + per-class table   (the method)
+#   uniform    band + purity + edge, no class table     (budget ablation)
+#   noedge     band + purity + class table, edge off    (depth-edge ablation)
+#   noband     purity + edge + class table              (band ablation)
+#   nopurity   band + edge + class table                (purity ablation)
+#   geometry   no band, no purity, no edge              (geometry control)
+#   random     random score, no band/edge               (structure bar)
+# Every arm at a given (keep_frac, seed) targets the same total budget.
+# Scored through the same eval_worldsplat path (metrics.py).
+PRUNE_ARMS = ("semantic", "uniform", "noedge", "noband", "nopurity",
+              "geometry", "random")
 PRUNE_SEEDS = (0, 1, 2)
 PRUNE_KEEP_FRACS = (0.25, 0.5, 0.75)
 PRUNE_STRENGTHS = (0.25, 0.5, 0.75)
+PRUNE_EDGE_TOLS = (0.02, 0.05, 0.1)
+PRUNE_MASK_MARGINS = (0.0, 1.0, 2.0, 4.0)
+PRUNE_MIN_VIEWS = (1, 3, 5)
+
+# UAVid class ids: 1 building, 2 road, 3 tree, 4 low vegetation,
+# 5 static car, 6 moving car, 7 human, 8 clutter. Calibrate on the target scene.
+UAVID_KEEP_FRAC = {1: 0.9, 2: 0.5, 3: 0.6, 4: 0.5,
+                   5: 0.8, 6: 0.8, 7: 0.8, 8: 0.4}
 
 
 @dataclass(frozen=True)
@@ -121,51 +133,84 @@ class PruneSpec:
     base: str = "base_30k"               # trained model id under <home>/output
     arm: str = "semantic"
     keep_frac: float = 0.5
+    keep_frac_class: Optional[dict] = None   # {class_id: f_c}; None = uniform
     strength: float = 0.5
     curve: float = 1.0
     band: float = 0.04
-    band_class: Optional[dict] = None    # {class_id: δ} table ([D20]); None = scalar
+    band_class: Optional[dict] = None    # {class_id: δ}; None = scalar
     epsilon: float = 0.005
-    allocation: str = "global"
-    target: Optional[int] = None         # mode (b): instance id kept whole
+    edge_tol: float = 0.05
+    edge_abs_tol: float = 0.02
+    edge_occlusion_only: bool = False
+    depth_dir: Optional[str] = None
+    mask_margin: float = 0.0
+    occlusion: bool = True
+    min_views: int = 3
     seed: int = 0
     label_adapter: str = "composite"
     label_dir: Optional[str] = None
     notes: str = ""
 
 
-def _prune_id(base: str, arm: str, keep_frac: float, strength: float, seed: int) -> str:
-    return f"p_{base}_{arm}_k{keep_frac:g}_s{strength:g}_{seed}"
+def _prune_id(base: str, arm: str, keep_frac: float, strength: float, seed: int,
+              variant: str = "") -> str:
+    v = f"_{variant}" if variant else ""
+    return f"p_{base}_{arm}_k{keep_frac:g}_s{strength:g}{v}_{seed}"
 
 
 def prune_specs(*, base: str = "base_30k",
                 seeds: Sequence[int] = PRUNE_SEEDS,
                 keep_fracs: Sequence[float] = PRUNE_KEEP_FRACS,
                 strengths: Sequence[float] = PRUNE_STRENGTHS,
+                edge_tols: Sequence[float] = PRUNE_EDGE_TOLS,
+                mask_margins: Sequence[float] = PRUNE_MASK_MARGINS,
+                min_views: Sequence[int] = PRUNE_MIN_VIEWS,
                 label_adapter: str = "composite",
                 label_dir: Optional[str] = None) -> List[PruneSpec]:
-    """Build the pruning grid: 3 arms x keep_fracs x seeds, plus a `strength`
-    sweep of the candidate and the two ablations (deduplicated by run_id)."""
+    """Build the pruning grid (deduplicated by run_id)."""
     specs: List[PruneSpec] = []
 
-    def add(arm, keep_frac, strength, seed, **kw):
+    def add(arm, keep_frac, strength, seed, variant="", **kw):
         specs.append(PruneSpec(
-            _prune_id(base, arm, keep_frac, strength, seed), base=base, arm=arm,
-            keep_frac=keep_frac, strength=strength, seed=seed,
-            label_adapter=label_adapter, label_dir=label_dir, **kw))
+            _prune_id(base, arm, keep_frac, strength, seed, variant),
+            base=base, arm=arm, keep_frac=keep_frac, strength=strength,
+            seed=seed, label_adapter=label_adapter, label_dir=label_dir, **kw))
 
-    for arm in ("semantic", "geometry", "random"):
+    table = dict(UAVID_KEEP_FRAC)
+    for arm in PRUNE_ARMS:
         for kf in keep_fracs:
             for seed in seeds:
-                add(arm, kf, 0.5, seed)
-    # strength sweep of the candidate at the primary budget (§5.1 order: s first)
+                if arm == "uniform":
+                    add(arm, kf, 0.5, seed)
+                elif arm in ("geometry", "random"):
+                    add(arm, kf, 0.5, seed, keep_frac_class=table,
+                        edge_tol=0.0)
+                elif arm == "noedge":
+                    add(arm, kf, 0.5, seed, keep_frac_class=table,
+                        edge_tol=0.0)
+                else:
+                    add(arm, kf, 0.5, seed, keep_frac_class=table)
+
+    # strength sweep of the candidate at the primary budget
     for st in strengths:
         for seed in seeds:
-            add("semantic", 0.5, st, seed)
-    # ablations at the primary budget
-    for seed in seeds:
-        add("noband", 0.5, 0.5, seed)
-        add("seg", 0.5, 0.5, seed, allocation="per_segment")
+            add("semantic", 0.5, st, seed, variant=f"st{st:g}",
+                keep_frac_class=table)
+    # depth-edge threshold sweep
+    for et in edge_tols:
+        for seed in seeds:
+            add("semantic", 0.5, 0.5, seed, variant=f"e{et:g}",
+                keep_frac_class=table, edge_tol=et)
+    # mask-margin sweep (class-boundary rim filter)
+    for mm in mask_margins:
+        for seed in seeds:
+            add("semantic", 0.5, 0.5, seed, variant=f"m{mm:g}",
+                keep_frac_class=table, mask_margin=mm)
+    # minimum-support sweep
+    for mv in min_views:
+        for seed in seeds:
+            add("semantic", 0.5, 0.5, seed, variant=f"v{mv}",
+                keep_frac_class=table, min_views=mv)
 
     seen, out = set(), []
     for s in specs:
@@ -179,16 +224,16 @@ PRUNE_RUNS: Dict[str, PruneSpec] = {s.run_id: s for s in prune_specs()}
 
 
 def _arm_flags(spec: PruneSpec) -> List[str]:
-    """The flat `prune_model.py` flags that select an arm (§5.2)."""
+    """The flat `prune_model.py` flags that select an arm."""
     if spec.arm == "geometry":
         return ["--no_band", "--no_purity"]
     if spec.arm == "random":
-        return ["--random"]                       # driver: random => band off
+        return ["--random"]
     if spec.arm == "noband":
         return ["--no_band"]
-    if spec.arm == "seg":
-        return ["--allocation", "per_segment"]
-    if spec.arm == "semantic":
+    if spec.arm == "nopurity":
+        return ["--no_purity"]
+    if spec.arm in ("semantic", "uniform", "noedge"):
         return []
     raise ValueError(f"unknown prune arm {spec.arm!r}; known: {PRUNE_ARMS}")
 
@@ -196,6 +241,7 @@ def _arm_flags(spec: PruneSpec) -> List[str]:
 def build_prune_cmd(spec: PruneSpec, base_dir, out_dir,
                     python: str = sys.executable) -> List[str]:
     """The `prune_model.py` command line for one pruning spec."""
+    edge_tol = 0.0 if spec.arm in ("geometry", "random", "noedge") else spec.edge_tol
     cmd = [python, "prune_model.py", "-m", str(base_dir),
            "--label_adapter", spec.label_adapter,
            "--keep_frac", str(spec.keep_frac),
@@ -203,28 +249,38 @@ def build_prune_cmd(spec: PruneSpec, base_dir, out_dir,
            "--curve", str(spec.curve),
            "--band", str(spec.band),
            "--epsilon", str(spec.epsilon),
-           "--allocation", spec.allocation,
+           "--edge_tol", f"{edge_tol:g}",
+           "--edge_abs_tol", str(spec.edge_abs_tol),
+           "--mask_margin", str(spec.mask_margin),
+           "--min_views", str(spec.min_views),
            "--seed", str(spec.seed),
            "--out_dir", str(out_dir)]
     if spec.label_dir:
         cmd += ["--label_dir", spec.label_dir]
+    if spec.depth_dir:
+        cmd += ["--depth_dir", spec.depth_dir]
+    if spec.keep_frac_class:
+        for c in sorted(spec.keep_frac_class):
+            cmd += ["--keep_frac_class",
+                    f"{int(c)}:{float(spec.keep_frac_class[c]):g}"]
     if spec.band_class:
         for c in sorted(spec.band_class):
             cmd += ["--band_class", f"{int(c)}:{float(spec.band_class[c]):g}"]
-    if spec.target is not None:
-        cmd += ["--target", str(spec.target)]
+    if spec.edge_occlusion_only:
+        cmd += ["--edge_occlusion_only"]
+    if not spec.occlusion:
+        cmd += ["--no_occlusion"]
     return cmd + _arm_flags(spec)
 
 
-def build_lod_cmd(base_dir, out_dir, *, budgets: Sequence[float] = PRUNE_KEEP_FRACS,
-                  label_adapter: str = "composite", label_dir: Optional[str] = None,
+def build_lod_cmd(base_dir, out_dir, *,
+                  budgets: Sequence[float] = PRUNE_KEEP_FRACS,
+                  label_adapter: str = "composite",
+                  label_dir: Optional[str] = None,
                   band: Optional[float] = None,
+                  keep_frac_class: Optional[dict] = None,
                   python: str = sys.executable) -> List[str]:
-    """The ``prune_model.py --export_family`` command for a LOD family (C3).
-
-    One frozen base model -> a manifest + N budget-matched PLYs, scored through
-    the same ``eval_worldsplat`` path as the single-budget runs.
-    """
+    """The ``prune_model.py --export_family`` command for a budget family."""
     cmd = [python, "prune_model.py", "-m", str(base_dir),
            "--label_adapter", label_adapter,
            "--export_family",
@@ -234,6 +290,10 @@ def build_lod_cmd(base_dir, out_dir, *, budgets: Sequence[float] = PRUNE_KEEP_FR
         cmd += ["--label_dir", label_dir]
     if band is not None:
         cmd += ["--band", str(band)]
+    if keep_frac_class:
+        for c in sorted(keep_frac_class):
+            cmd += ["--keep_frac_class",
+                    f"{int(c)}:{float(keep_frac_class[c]):g}"]
     return cmd
 
 
@@ -253,7 +313,8 @@ def run_prune(spec: PruneSpec, home_dir: Optional[str] = None,
     base_dir = Path(home) / "output" / spec.base
     out_dir = prune_dir(spec, home_dir)
     print(f"[runs] prune {spec.run_id}: base={base_dir} arm={spec.arm} "
-          f"keep_frac={spec.keep_frac:g} strength={spec.strength:g} seed={spec.seed}")
+          f"keep_frac={spec.keep_frac:g} strength={spec.strength:g} "
+          f"edge_tol={spec.edge_tol:g} seed={spec.seed}")
     cmd = build_prune_cmd(spec, base_dir, out_dir)
     print(f"[runs]   $ {' '.join(cmd)}")
     if not dry:
@@ -413,8 +474,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.list_prune:
         for r in PRUNE_RUNS.values():
-            print(f"[prune] {r.run_id:30s} base={r.base:12s} arm={r.arm:9s} "
-                  f"keep_frac={r.keep_frac:<4g} strength={r.strength:<4g} seed={r.seed}")
+            print(f"[prune] {r.run_id:44s} base={r.base:12s} arm={r.arm:8s} "
+                  f"keep_frac={r.keep_frac:<4g} strength={r.strength:<4g} "
+                  f"edge={r.edge_tol:<4g} seed={r.seed}")
         return 0
     if args.prune:
         run_prune_by_id(args.prune, home_dir=args.home_dir, dry=args.dry_run)

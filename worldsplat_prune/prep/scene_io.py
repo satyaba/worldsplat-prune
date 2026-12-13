@@ -257,7 +257,7 @@ def point_labels_from_views(scene: "ColmapScene", labels_dir: str | Path,
     Per-view maps may be PNG id maps or int32 ``.npy`` maps (e.g. composite
     ``(class, instance)`` maps, which exceed the 16-bit PNG range). An optional
     ``transform`` is applied to each loaded map before lifting — e.g.
-    ``transform=decode_class`` to lift the class half of a composite map.
+    ``transform=lambda m: m // 10000`` to lift the class half of a composite map.
     """
     labels_dir = Path(labels_dir)
     P = scene.xyz.shape[0]
@@ -351,8 +351,8 @@ def read_view_map(labels_dir: str | Path, stem: str) -> np.ndarray | None:
 def assign_within_radius(label_map: np.ndarray, radius: int) -> np.ndarray:
     """Extend labels into nearby void pixels (depth-free "splat" of 2D labels).
 
-    Unlike :func:`worldsplat_prune.semantic_utils.fill_void_nearest`, this only fills pixels
-    within ``radius`` of a labelled pixel, so empty background is left as void.
+    Unlike a nearest-fill of every void pixel, this only fills pixels within
+    ``radius`` of a labelled pixel, so empty background is left as void.
     """
     if radius <= 0:
         return label_map.astype(np.int32)
@@ -376,8 +376,7 @@ def splat_point_labels_to_views(scene: ColmapScene, point_labels: np.ndarray,
     """Rasterise **3D point labels** into per-view id maps.
 
     This is the normalizer that lets *any* method producing per-point-cloud
-    instance labels (MaskClustering, SAMPro3D, our fusion, ...) be fed to the
-    per-view ``semantic_instance/`` interface WorldSplat-Prune consumes. Points on screen are
+    labels be fed to the per-view id-map interface the pruner consumes. Points on screen are
     painted far-to-near so the nearest surface wins; labels are then dilated into
     a ``radius``-px neighbourhood. Returns the number of views written.
     """

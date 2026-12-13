@@ -1,10 +1,10 @@
 """UAVid SegFormer class-only front-end (T2, spec §2.2).
 
 Infers per-view **class-only** maps with a SegFormer trained on **UAVid** (8
-classes), adapted to GauU ([D31]), and writes them as canonical **class-only
+classes), adapted to GauU (self-training), and writes them as canonical **class-only
 composite** ids ``class_id * 10_000 + 1`` (``0 == void``) under
 ``<dataset>/semantic_composite/<stem>.npy`` — so the existing
-``--label_adapter composite`` path consumes them unchanged ([D27]: **no new
+``--label_adapter composite`` path consumes them unchanged (**no new
 adapter**, only ``instance_id = 1``).
 
 Heavy deps (mmsegmentation / MMCV / torch) are imported **lazily**: the pure
@@ -30,7 +30,7 @@ import numpy as np
 from PIL import Image
 
 from ..datasets.composite import COMPOSITE_STRIDE, encode, write_composite_map
-from ..segment_sam2 import IMAGE_EXTS
+from ..semantic_utils import IMAGE_EXTS
 
 # UAVid 8-class taxonomy (spec §2.2 / docs/datasets.md §3.2). Ids are 1..8,
 # 0 == void; the order is the segmenter's label order and must stay stable.

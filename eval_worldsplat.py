@@ -11,11 +11,11 @@ method: WorldSplat-Prune models and upstream-graphdeco PLYs alike (a vanilla PLY
 loads with no WorldSplat-Prune buffers). The RGB rasterization is stock 3DGS, so the
 numbers are directly comparable across methods.
 
-The band/interior split is dataset-driven: it is computed from the Replica
-class labels under ``<source_path>/semantic_class`` through the same
-``worldsplat_prune`` adapter the trainer uses. If the labels are absent (or the model was
-trained on a scene without them) the band/interior metrics are omitted and
-only the global metrics are reported.
+The band/interior split is dataset-driven: it is computed from the class maps
+under ``<source_path>/semantic_composite`` through the same
+``worldsplat_prune`` adapter the pruner uses. If the labels are absent (or the
+model was trained on a scene without them) the band/interior metrics are omitted
+and only the global metrics are reported.
 
     python eval_worldsplat.py -m <model_path> --iteration <N> --json_out <file.json>
     python eval_worldsplat.py -m <model_path> --boundary_band 4 --skip_train
@@ -40,7 +40,7 @@ from utils.general_utils import safe_state
 from utils.image_utils import psnr
 from utils.loss_utils import ssim
 
-# Replica adapter + geometry (same code the trainer uses).
+# Class adapter + geometry (same code the pruner uses).
 try:
     from worldsplat_prune import semantic_utils as su
     from worldsplat_prune.datasets import get_adapter
@@ -258,7 +258,7 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
 
 def run(dataset, iteration, pipe, skip_train, skip_test, boundary_band,
         json_out=None, lpips_net=DEFAULT_LPIPS_NET,
-        adapter_name="replica", label_dir="", min_seg_area=0,
+        adapter_name="composite", label_dir="",
         backend="inria", no_images=False):
     # HLOC/COLMAP scenes here have no depth: force depth mode off.
     dataset.depths = ""
@@ -273,14 +273,13 @@ def run(dataset, iteration, pipe, skip_train, skip_test, boundary_band,
     bg = torch.tensor([1, 1, 1] if dataset.white_background else [0, 0, 0],
                       dtype=torch.float32, device="cuda")
 
-    # Semantic labels (band/interior) — optional; a scene without semantic_class
-    # simply reports global metrics.
+    # Semantic labels (band/interior) — optional; a scene without
+    # semantic_composite simply reports global metrics.
     store = None
     if LABELS_AVAILABLE:
         try:
             adapter = get_adapter(adapter_name, dataset.source_path,
-                                  {"label_dir": label_dir or None,
-                                   "min_area": min_seg_area})
+                                  {"label_dir": label_dir or None})
             store = SemanticStore(adapter, device="cuda")
             print(f"[eval] label adapter: {adapter.meta()}")
         except Exception as e:
@@ -356,23 +355,21 @@ if __name__ == "__main__":
                              "frames on demand instead of loading every image")
     # Label source for the band/interior split. Defaults are None so
     # get_combined_args lets the values saved in cfg_args at train time win;
-    # fall back to the Replica adapter when neither source is present.
+    # fall back to the composite (class-only) adapter when neither source is
+    # present.
     parser.add_argument("--label_adapter", default=None, type=str,
                         help="label adapter name (worldsplat_prune/datasets)")
     parser.add_argument("--label_dir", default=None, type=str,
                         help="per-view label directory (defaults per adapter)")
-    parser.add_argument("--min_seg_area", default=None, type=int)
     parser.add_argument("--quiet", action="store_true")
     args = get_combined_args(parser)
     print("Evaluating " + args.model_path)
     safe_state(args.quiet)
     adapter_name = getattr(args, "label_adapter", None)
     label_dir = getattr(args, "label_dir", None)
-    min_seg_area = getattr(args, "min_seg_area", None)
     run(model.extract(args), args.iteration, pipeline.extract(args),
         args.skip_train, args.skip_test, args.boundary_band,
         args.json_out or None, args.lpips_net,
-        adapter_name=adapter_name or "replica",
+        adapter_name=adapter_name or "composite",
         label_dir=label_dir or "",
-        min_seg_area=min_seg_area or 0,
         backend=args.backend, no_images=args.no_images)

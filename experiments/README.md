@@ -58,11 +58,11 @@ them to verify the whole pipeline before committing to 30 000 iters. `--all` and
 Add a run by appending a `RunSpec` to `RUNS`. All runs share the `--eval`
 (llffhold=8) train/test split, so rows are comparable across methods.
 
-### The pruning-ablation manifest (§4–5)
+### The pruning-ablation manifest
 
 Post-reconstruction pruning has its own grid (`PRUNE_RUNS`): each spec prunes a
 **trained base model** (`<home>/output/<base>`, default `base_30k`) and is scored
-through the same metric path. The arms are the §5.2 control matrix.
+through the same metric path. The arms are the paper-method ablation matrix.
 
 ```bash
 python -m experiments.runs --list-prune        # show the grid
@@ -72,15 +72,17 @@ python -m experiments.runs --all-prune
 
 | arm | `prune_model.py` flags | role |
 |---|---|---|
-| `semantic` | _(defaults)_ | candidate: band protect + purity confidence |
-| `geometry` | `--no_band --no_purity` | control: geometry-only score, no band |
-| `random` | `--random` | structure bar (random allocation, band off) |
-| `noband` | `--no_band` | ablation: confidence, no band protect |
-| `seg` | `--allocation per_segment` | ablation (§7.3) |
+| `semantic` | _(defaults + `--keep_frac_class`)_ | method: band + purity + edge + per-class budget |
+| `uniform` | _(defaults, no class table)_ | budget ablation: uniform fractions |
+| `noedge` | `--edge_tol 0` | depth-edge ablation |
+| `noband` | `--no_band` | band ablation |
+| `nopurity` | `--no_purity` | purity ablation |
+| `geometry` | `--no_band --no_purity --edge_tol 0` | geometry-only control |
+| `random` | `--random --edge_tol 0` | structure bar |
 
-Default grid: 3 arms × `keep_frac ∈ {0.25, 0.5, 0.75}` × seeds `{0, 1, 2}`, plus
-a `strength` sweep of the candidate and the two ablations. Every arm at a given
-`(keep_frac, seed)` keeps the **same Gaussian count**, so rows are matched.
+Default grid: 7 arms × `keep_frac ∈ {0.25, 0.5, 0.75}` × seeds `{0, 1, 2}`, plus
+`strength`, `edge_tol`, `mask_margin` and `min_views` sweeps. Every arm at a
+given `(keep_frac, seed)` targets the same total budget, so rows are matched.
 Regenerate a narrower grid with
 `prune_specs(keep_fracs=..., strengths=..., seeds=...)`.
 
@@ -230,7 +232,7 @@ so pruned/upstream PLYs alike are directly comparable. The extractor ensures the
 local rasterizer is installed first (same rasterizer-swap rule as training).
 
 The **band/interior** split is dataset-driven: it comes from the class labels
-under `<source_path>/semantic_class` (or a SAM2/instance dir), through the same
+under `<source_path>/semantic_composite` (class-only), through the same
 `worldsplat_prune` adapter. If they are absent, only the global metrics are
 reported and the band/interior columns are blank.
 

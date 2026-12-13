@@ -1,67 +1,59 @@
-"""Post-hoc label lifting onto 3D Gaussians — the class-vote pass (§3).
+"""Post-hoc, depth-aware label lifting onto 3D Gaussians — the class-vote pass.
 
-The prompt-driven front-end (§2.2) produces a per-view canonical label map
-``L_v`` (a composite ``(class, instance)`` id, ``0 == void``). This module
-re-projects those 2D maps onto the **Gaussian centres** of an already-trained
-model and reduces them into a per-Gaussian semantic signature, the *vote
-bundle* consumed by the pruning operator (§4–5).
+The SegFormer/UAVid front-end (paper §3.1) produces a per-view class map ``L_v``
+(a class-only composite id, ``0 == void``). This module re-projects those 2D maps
+onto the Gaussian centres of an already-trained model and reduces them into a
+per-Gaussian semantic signature consumed by the pruning operator.
 
-This is the post-hoc replacement for the training-time online vote
-(``GaussianModel.add_semantic_stats``), whose buffers were never persisted to
-the PLY (``docs/worldsplat_prune_spec.md`` §3): on a loaded model they are
-absent, so the vote must be recomputed in one deterministic pass.
+Mechanism (paper §3.2–§3.3):
 
-Mechanism (mirrors the trainer's convention, [D6]/[D8]):
+* membership — ``render`` (default): a Gaussian is a member of a view when the
+  rasterizer gives it a footprint (``radii > 0``); ``project`` (preview/ablation):
+  its centre lands inside the image rectangle;
+* pixel lookup — the centre is projected through ``cam.full_proj_transform`` and
+  ``L_v``/``dt`` are sampled at the nearest pixel;
+* **occlusion** (default on) — a depth-aware lifting guard: a sample is dropped
+  when the Gaussian is behind the visible surface at its pixel, i.e.
+  ``1/z_g < (1 - depth_tol) * ref(p_g)``, where ``ref`` is the rasterizer's
+  α-weighted inverse depth (or a per-pixel z-buffer of the centres under
+  ``project``);
+* **mask-margin** (default 0) — drop samples within ``mask_margin`` px of a
+  class boundary;
+* **geometry-edge term** (default on) — a second boundary distance from depth
+  discontinuities: ``dt_geom`` is the distance to the nearest depth jump. The
+  depth source is, in order, ``depth_dir`` files, an adapter ``load_depth``
+  hook, or the rasterizer's rendered inverse depth. ``boundary_dist`` is
+  ``min(d_class, d_geom) / dt_norm`` so a thin depth ridge can protect a
+  Gaussian the class map leaves void;
+* vote — ``majority`` (default): argmax over the per-Gaussian id histogram,
+  ties -> void; ``first``: the first non-void id (view order deterministic,
+  sorted by ``image_name``).
 
-* membership — ``render`` ([D6] default): a Gaussian is a member of a view when
-  the CUDA rasteriser gives it a footprint (``radii > 0``); ``project`` (cheap
-  preview, CPU-ok): its centre lands inside the image rectangle;
-* pixel lookup — the centre is projected through ``cam.full_proj_transform``
-  (the same transform the rasteriser uses) and ``L_v``/``dt`` are sampled at the
-  nearest pixel, exactly as ``add_semantic_stats`` did after the render;
-* **occlusion** — a centre-projection test is depth-blind, so geometry *behind*
-  the visible surface inherits the surface's label, painting a ghost of the
-  object onto the background (spec Risk 1). When ``occlusion`` is on (default),
-  a sample only counts if the Gaussian is not behind the rendered surface:
-  its inverse depth ``1/z`` must be within ``depth_tol`` of the pixel's
-  reference inverse depth — the rasteriser's α-weighted ``1/z`` under ``render``,
-  or a per-pixel nearest-``z`` z-buffer of the centres under ``project``;
-* vote — ``first`` ([D8] default): the first non-void id a Gaussian sees is
-  frozen (view order is deterministic, sorted by ``image_name``); ``majority``:
-  argmax over the per-Gaussian id histogram, ties → void.
-
-Output bundle (§3.4) — detached tensors, *not* model state:
-
-============== ================= ===============================================
-field          shape             meaning
-============== ================= ===============================================
-``seg``        ``long [N]``      assigned id (0 = void/unassigned)
-``purity``     ``float [N]``     ``seg_cnt / tot`` (first) or ``hist_max / tot``
-``void_frac``  ``float [N]``     ``void / (labeled + void)`` ∈ [0, 1]
-``boundary_dist`` ``float [N]``  ``min(dt_class, dt_geom) / dt_norm`` ∈ [0, 1] (0 = on edge, [D20]/T2)
-``n_views``    ``long [N]``      #views that sampled the Gaussian (occlusion-aware)
-``seg_hist``   ``float [N, K]``  id distribution (optional, ``dense_hist``)
-``hist_labels`` ``long [K]``     the id behind each ``seg_hist`` column
-``meta``       ``dict``          visibility, vote, occlusion, view order, ...
-============== ================= ===============================================
-
-Finalization: ``min_views`` ([D7] default 3) → below it ``seg = 0`` and
-``purity = 0``; never-seen (``tot == 0``) or seen-only-in-void → ``seg = 0``,
+Output bundle (paper §3.2): ``seg``, ``purity``, ``boundary_dist``, ``n_views``
+and ``meta``. Finalization: ``min_views`` (default 3) -> below it ``seg = 0``
+and ``purity = 0``; never-seen (or seen only in void) -> ``seg = 0``,
 ``purity = 0``, ``boundary_dist = 1.0`` (conservative "interior", so the band
 does not protect it).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence
 
+import numpy as np
 import torch
 
-# Hyperparameters fixed by the design doc ([D7], [D11]).
+from . import semantic_utils as su
+
+# Hyperparameters fixed by the paper.
 DEFAULT_DT_NORM = 100.0      # px scaling for `d_i`: dt_norm px -> d_i = 1
-DEFAULT_MIN_VIEWS = 3        # [D7]
+DEFAULT_MIN_VIEWS = 3        # minimum views with a sample
 DEFAULT_DEPTH_TOL = 0.02     # relative tolerance on inverse depth for occlusion
+DEFAULT_EDGE_TOL = su.DEFAULT_EDGE_TOL
+DEFAULT_EDGE_ABS_TOL = su.DEFAULT_EDGE_ABS_TOL
 _OFFSET = 1 << 32            # packing base for (gaussian, label) keys
+_DEPTH_EXTS = (".npy", ".png", ".tif", ".tiff", ".bmp")
 
 
 # --------------------------------------------------------------------------- #
@@ -69,15 +61,12 @@ _OFFSET = 1 << 32            # packing base for (gaussian, label) keys
 # --------------------------------------------------------------------------- #
 @dataclass
 class VoteBundle:
-    """Per-Gaussian semantic signature (§3.4). All tensors are detached."""
+    """Per-Gaussian semantic signature. All tensors are detached."""
 
     seg: torch.Tensor                     # long [N]
     purity: torch.Tensor                  # float [N]
-    void_frac: torch.Tensor               # float [N]
     boundary_dist: torch.Tensor           # float [N]
     n_views: torch.Tensor                 # long [N]
-    seg_hist: Optional[torch.Tensor] = None        # float [N, K] or None
-    hist_labels: Optional[torch.Tensor] = None     # long [K] or None
     meta: dict = field(default_factory=dict)
 
     @property
@@ -88,21 +77,19 @@ class VoteBundle:
         """One-line diagnostic (the 'is this scene usable at all' readout)."""
         m = self.meta
         occl = "occl" if m.get("occlusion") else "no-occl"
-        return (f"vote[{m.get('visibility')}/{m.get('vote')}/{occl}] "
+        edge = (f"edge={m.get('edge_source')}" if m.get("edge_term")
+                else "edge=off")
+        return (f"vote[{m.get('visibility')}/{m.get('vote')}/{occl}/{edge}] "
                 f"N={self.n_gaussians} visible={m.get('n_visible')} "
                 f"labeled={m.get('n_labeled')} "
-                f"mean_purity={m.get('mean_purity'):.3f} "
-                f"mean_void_frac={m.get('mean_void_frac'):.3f}")
+                f"mean_purity={m.get('mean_purity'):.3f}")
 
 
 # --------------------------------------------------------------------------- #
 # camera order + projection                                                     #
 # --------------------------------------------------------------------------- #
 def order_cameras(cameras: Sequence[Any], order: str = "sorted") -> List[Any]:
-    """Deterministic view order for the vote ([D8] — 'first' depends on order).
-
-    ``sorted`` sorts by ``image_name``; ``given`` keeps the caller's order.
-    """
+    """Deterministic view order for the vote (``first`` depends on order)."""
     if order == "sorted":
         return sorted(cameras, key=lambda c: c.image_name)
     if order == "given":
@@ -114,18 +101,14 @@ def project_centers(xyz: torch.Tensor, cam: Any):
     """Project Gaussian centres into ``cam`` pixels.
 
     Uses ``cam.full_proj_transform`` (4x4, world -> clip) exactly as the
-    rasteriser does, then the perspective divide and the NDC -> pixel map.
+    rasterizer does, then the perspective divide and the NDC -> pixel map.
     Returns ``(u, v, depth, in_bounds)``; ``u``/``v`` are float pixels,
-    ``depth`` is the clip-space ``w`` (positive in front of the camera, equal to
-    the camera-space ``z`` the rasteriser stores), and ``in_bounds`` is
-    ``depth > 0`` **and** the centre inside the image.
+    ``depth`` is the clip-space ``w`` (positive in front of the camera), and
+    ``in_bounds`` is ``depth > 0`` **and** the centre inside the image.
     """
     M = cam.full_proj_transform.to(device=xyz.device, dtype=xyz.dtype)
     ones = xyz.new_ones((xyz.shape[0], 1))
     h = torch.cat([xyz, ones], dim=1)              # [N, 4]
-    # row-vector convention matching the trainer: `full_proj_transform` is
-    # already (P @ W2V)^T, so points are applied as `h @ M` (equivalently
-    # `M.T @ h_col`), exactly as `geom_transform_points` / the rasteriser do.
     p = h @ M                                       # [N, 4]
     w = p[:, 3]
     in_front = w > 1e-6
@@ -189,10 +172,9 @@ class _RenderPipe:
 def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
     """Build the ``render``-visibility provider: ``cam -> (radii, invdepth)``.
 
-    ``invdepth`` is the rasteriser's α-weighted inverse-depth map (``[H, W]``),
-    used for the occlusion test. Imported lazily so this module stays importable
-    without the CUDA rasteriser (the ``project`` path and the pure helpers are
-    CPU-ok).
+    ``invdepth`` is the rasterizer's α-weighted inverse-depth map (``[H, W]``),
+    used for the occlusion test and as the default geometry-edge depth source.
+    Imported lazily so this module stays importable without the CUDA rasterizer.
     """
     from gaussian_renderer import render as _render
 
@@ -206,6 +188,46 @@ def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
         return pkg["radii"], pkg.get("depth")
 
     return fn
+
+
+# --------------------------------------------------------------------------- #
+# depth source for the geometry-edge term                                       #
+# --------------------------------------------------------------------------- #
+def _resolve_depth_path(depth_dir, image_name: str) -> Optional[Path]:
+    base = Path(depth_dir)
+    stem = Path(image_name).stem
+    for ext in _DEPTH_EXTS:
+        p = base / f"{stem}{ext}"
+        if p.exists():
+            return p
+    return None
+
+
+def _edge_depth_map(store, cam, ref_map, visibility: str, depth_dir,
+                    H: int, W: int):
+    """Return ``(depth[H, W] float32, source)`` for the edge term, or ``(None, None)``.
+
+    Precedence: ``depth_dir`` > adapter ``load_depth`` > rendered inverse depth.
+    """
+    if depth_dir:
+        p = _resolve_depth_path(depth_dir, cam.image_name)
+        if p is not None:
+            return su.resize_depth(su.read_depth(p), H, W), "file"
+
+    load_depth = getattr(getattr(store, "adapter", None), "load_depth", None)
+    if load_depth is not None:
+        d = load_depth(cam.image_name)
+        if d is not None:
+            return su.resize_depth(d, H, W), "file"
+
+    if visibility == "render" and ref_map is not None:
+        ref = ref_map.detach().to(torch.float32).cpu().numpy()
+        if ref.ndim == 3:
+            ref = ref[0]
+        depth = np.where(ref > 0, 1.0 / np.clip(ref, 1e-12, None), 0.0)
+        return depth.astype(np.float32), "render"
+
+    return None, None
 
 
 # --------------------------------------------------------------------------- #
@@ -234,68 +256,51 @@ def _reduce_majority(vote_idx: torch.Tensor, vote_lab: torch.Tensor, n: int):
     return seg, topcount
 
 
-def _build_hist(vote_idx, vote_lab, n) -> tuple:
-    """Dense ``[N, K]`` id histogram from unique (gaussian, id) pairs."""
-    device = vote_idx.device
-    labels = torch.unique(vote_lab)
-    hist = torch.zeros((n, labels.numel()), dtype=torch.float32, device=device)
-    if labels.numel() == 0:
-        return hist, labels
-    keys = vote_idx.to(torch.int64) * _OFFSET + vote_lab.to(torch.int64)
-    uniq, counts = torch.unique(keys, return_counts=True)
-    gi = uniq // _OFFSET
-    gl = uniq % _OFFSET
-    col = torch.searchsorted(labels, gl)
-    hist[gi, col] = counts.to(torch.float32)
-    return hist, labels
-
-
 # --------------------------------------------------------------------------- #
 # main pass                                                                     #
 # --------------------------------------------------------------------------- #
 def vote_classes_over_views(gaussians, cameras, store, *,
                             visibility: str = "render",
-                            vote: str = "first",
+                            vote: str = "majority",
                             dt_norm: float = DEFAULT_DT_NORM,
                             min_views: int = DEFAULT_MIN_VIEWS,
                             occlusion: bool = True,
                             depth_tol: float = DEFAULT_DEPTH_TOL,
                             mask_margin: float = 0.0,
-                            dense_hist: bool = False,
+                            edge_tol: float = DEFAULT_EDGE_TOL,
+                            edge_abs_tol: float = DEFAULT_EDGE_ABS_TOL,
+                            edge_occlusion_only: bool = False,
+                            depth_dir: Optional[str] = None,
                             chunk: int = 200_000,
                             camera_order: str = "sorted",
                             render_fn: Optional[Callable[[Any], Any]] = None,
                             pipe=None, bg=None) -> VoteBundle:
-    """Recompute the per-Gaussian semantic signature from per-view maps (§3).
+    """Recompute the per-Gaussian semantic signature from per-view maps.
 
     Parameters
     ----------
     gaussians
         A loaded ``GaussianModel`` (only ``get_xyz`` is read).
     cameras
-        The view list the vote may see — **train-only** ([D10]).
+        The view list the vote may see -- **train-only**.
     store
         A :class:`~worldsplat_prune.semantic_store.SemanticStore`; ``get``
-        yields ``{"label", "dt", ...}`` on device.
+        yields ``{"label", "dt"}`` on device.
     visibility
-        ``"render"`` ([D6] default) or ``"project"`` (cheap/preview).
+        ``"render"`` (default; footprint ``radii > 0``) or ``"project"``
+        (preview/ablation; centre in frame).
     vote
-        ``"first"`` ([D8] default) or ``"majority"``.
-    occlusion
-        Drop samples whose Gaussian is behind the visible surface (default on;
-        fixes the background-ghost failure — spec Risk 1).
-    depth_tol
-        Relative tolerance on inverse depth: a Gaussian is occluded when its
-        ``1/z`` is below ``(1 - depth_tol) x`` the pixel reference.
+        ``"majority"`` (default) or ``"first"`` (ablation).
+    occlusion, depth_tol
+        Depth-aware lifting guard (default on, τ = 0.02).
     mask_margin
-        Drop samples whose pixel is within this many px of a label boundary
-        (``dt < mask_margin``). Front-end masks are a pixel or two generous at
-        silhouettes, so rim samples are where background geometry wrongly
-        inherits the object id; ``0`` disables the filter.
+        Drop samples within this many px of a class boundary (0 disables).
+    edge_tol, edge_abs_tol, edge_occlusion_only
+        Geometry-edge term (paper §3.3). ``edge_tol = 0`` disables it.
+    depth_dir
+        Optional per-view depth directory; overrides rendered depth.
     dt_norm, min_views
-        See §3.4 ([D11], [D7]).
-    dense_hist
-        Also materialise the ``[N, K]`` id histogram (and its labels).
+        Normalizer for ``d_i`` and the minimum support.
     chunk
         Gaussian-chunk size for the sample/accumulate step (memory bound).
     camera_order
@@ -320,15 +325,15 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     tot = torch.zeros(N, dtype=torch.long, device=device)
     void = torch.zeros(N, dtype=torch.long, device=device)
     dt_sum = torch.zeros(N, dtype=torch.float32, device=device)
-    geom_sum = torch.zeros(N, dtype=torch.float32, device=device)
-    n_geom = torch.zeros(N, dtype=torch.long, device=device)
+    edge_sum = torch.zeros(N, dtype=torch.float32, device=device)
+    n_edge = torch.zeros(N, dtype=torch.long, device=device)
     top1 = torch.zeros(N, dtype=torch.long, device=device)
     top1_cnt = torch.zeros(N, dtype=torch.long, device=device)
 
     if visibility == "render" and render_fn is None:
         render_fn = make_render_fn(gaussians, pipe=pipe, bg=bg)
 
-    collect = (vote == "majority") or dense_hist
+    collect = (vote == "majority")
     vote_idx: List[torch.Tensor] = []
     vote_lab: List[torch.Tensor] = []
 
@@ -336,6 +341,9 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     n_occluded = 0
     n_masked = 0
     n_edge_views = 0
+    edge_sources: set = set()
+    edge_enabled = float(edge_tol) > 0.0
+
     for cam in cams:
         sem = store.get(cam.image_name, int(cam.image_height), int(cam.image_width))
         if sem is None:
@@ -343,9 +351,6 @@ def vote_classes_over_views(gaussians, cameras, store, *,
         n_processed += 1
         label_map = sem["label"]
         dt_map = sem["dt"]
-        dtg_map = sem.get("dt_geom")
-        if dtg_map is not None:
-            n_edge_views += 1
         H, W = int(label_map.shape[0]), int(label_map.shape[1])
 
         # Project every centre once per view (also the z-buffer for `project`).
@@ -365,21 +370,35 @@ def vote_classes_over_views(gaussians, cameras, store, *,
         # A sample has a pixel only where the centre is in frame.
         has_pixel_all = counted_all & inb_all
 
+        # The rendered depth map is shared by the occlusion filter and the
+        # geometry-edge term, so keep it even when occlusion is disabled.
         ref_map = None
-        if occlusion:
-            if invdepth is not None:
-                ref_map = invdepth
-                if ref_map.dim() == 3:               # rasteriser returns [1,H,W]
-                    ref_map = ref_map[0]
-                ref_map = ref_map.to(torch.float32)
-            else:
-                ref_map = pixel_min_invdepth(u_all, v_all, w_all,
-                                             has_pixel_all, H, W)
+        if invdepth is not None:
+            ref_map = invdepth
+            if ref_map.dim() == 3:                   # rasterizer returns [1,H,W]
+                ref_map = ref_map[0]
+            ref_map = ref_map.to(torch.float32)
+        elif occlusion:
+            ref_map = pixel_min_invdepth(u_all, v_all, w_all,
+                                         has_pixel_all, H, W)
+
+        # Geometry-edge distance transform (paper §3.3), once per view.
+        edge_map = None
+        if edge_enabled:
+            depth_map, source = _edge_depth_map(
+                store, cam, ref_map, visibility, depth_dir, H, W)
+            if depth_map is not None:
+                dtg, _ = su.geometry_distance_transform(
+                    depth_map, edge_tol=edge_tol, abs_tol=edge_abs_tol,
+                    occlusion_only=edge_occlusion_only)
+                edge_map = torch.as_tensor(dtg, device=device)
+                n_edge_views += 1
+                edge_sources.add(source)
 
         flat_label = label_map.reshape(-1)
         flat_dt = dt_map.reshape(-1)
-        flat_dtg = dtg_map.reshape(-1) if dtg_map is not None else None
         flat_ref = ref_map.reshape(-1) if ref_map is not None else None
+        flat_edge = edge_map.reshape(-1) if edge_map is not None else None
 
         for start in range(0, N, chunk):
             stop = min(start + chunk, N)
@@ -404,7 +423,7 @@ def vote_classes_over_views(gaussians, cameras, store, *,
                 if not counted.any():
                     continue
 
-            if flat_ref is not None:
+            if occlusion and flat_ref is not None:
                 ref = _gather_flat(flat_ref, idx, sample_ok, torch.float32)
                 gi = 1.0 / w_all[start:stop].clamp_min(1e-12)
                 # behind the surface (smaller 1/z) -> occluded, dropped entirely
@@ -422,12 +441,13 @@ def vote_classes_over_views(gaussians, cameras, store, *,
             void[start:stop] += void_sel.to(torch.long)
             dt_sum[start:stop] += torch.where(lab_sel, dtv, torch.zeros_like(dtv))
 
-            if flat_dtg is not None:
-                # geometry edge term ([D20]/T2): finite where depth is valid
-                dtg = _gather_flat(flat_dtg, idx, sample_ok, torch.float32)
+            if flat_edge is not None:
+                # geometry edge term: finite where depth is valid
+                dtg = _gather_flat(flat_edge, idx, sample_ok, torch.float32)
                 gvalid = sample_ok & torch.isfinite(dtg)
-                geom_sum[start:stop] += torch.where(gvalid, dtg, torch.zeros_like(dtg))
-                n_geom[start:stop] += gvalid.to(torch.long)
+                edge_sum[start:stop] += torch.where(gvalid, dtg,
+                                                    torch.zeros_like(dtg))
+                n_edge[start:stop] += gvalid.to(torch.long)
 
             if vote == "first":
                 t1 = top1[start:stop]
@@ -462,8 +482,6 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     seg = torch.where(keep, seg_raw, torch.zeros_like(seg_raw))
     denom = tot.to(torch.float32).clamp_min(1.0)
     purity = torch.where(seg > 0, numer / denom, torch.zeros_like(denom))
-    void_frac = torch.where(seen, void.to(torch.float32) / denom,
-                            torch.zeros_like(denom))
     d_class = torch.where(n_lab > 0,
                           dt_sum / (n_lab.to(torch.float32) * float(dt_norm)),
                           torch.ones(N, dtype=torch.float32, device=device))
@@ -471,50 +489,49 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     edge_active = n_edge_views > 0
     if edge_active:
         # min(class-edge, geometry-edge): a thin depth ridge can protect a
-        # Gaussian the class map leaves void ([D20]/T2). No depth -> unchanged.
-        d_geom = torch.where(n_geom > 0,
-                             geom_sum / (n_geom.to(torch.float32) * float(dt_norm)),
+        # Gaussian the class map leaves void.
+        d_geom = torch.where(n_edge > 0,
+                             edge_sum / (n_edge.to(torch.float32) * float(dt_norm)),
                              torch.ones(N, dtype=torch.float32, device=device))
         d = torch.minimum(d_class, d_geom).clamp_(0.0, 1.0)
     else:
         d = d_class
 
-    seg_hist = hist_labels = None
-    if dense_hist:
-        if vote_idx:
-            seg_hist, hist_labels = _build_hist(torch.cat(vote_idx),
-                                                torch.cat(vote_lab), N)
-        else:
-            seg_hist = torch.zeros((N, 0), dtype=torch.float32, device=device)
-            hist_labels = torch.zeros(0, dtype=torch.long, device=device)
-
     n_labeled = int((seg > 0).sum().item())
     n_seen = int(seen.sum().item())
+    if not edge_sources:
+        edge_source = "none"
+    elif len(edge_sources) == 1:
+        edge_source = next(iter(edge_sources))
+    else:
+        edge_source = "mixed"
     meta = {
         "visibility": visibility,
         "vote": vote,
         "occlusion": bool(occlusion),
         "depth_tol": float(depth_tol),
         "mask_margin": float(mask_margin),
+        "edge_tol": float(edge_tol),
+        "edge_abs_tol": float(edge_abs_tol),
+        "edge_occlusion_only": bool(edge_occlusion_only),
+        "edge_term": bool(edge_active),
+        "edge_source": edge_source,
+        "n_edge_views": int(n_edge_views),
         "camera_order": camera_order,
         "view_order": [c.image_name for c in cams],
         "n_views_processed": n_processed,
         "n_occluded": n_occluded,
         "n_masked": n_masked,
-        "edge_term": bool(edge_active),
-        "n_edge_views": int(n_edge_views),
         "dt_norm": float(dt_norm),
         "min_views": int(min_views),
         "n_gaussians": N,
         "n_visible": n_seen,
         "n_labeled": n_labeled,
         "mean_purity": float(purity[seg > 0].mean()) if n_labeled else 0.0,
-        "mean_void_frac": float(void_frac[seen].mean()) if n_seen else 0.0,
     }
 
-    return VoteBundle(seg=seg, purity=purity, void_frac=void_frac,
-                      boundary_dist=d, n_views=tot,
-                      seg_hist=seg_hist, hist_labels=hist_labels, meta=meta)
+    return VoteBundle(seg=seg, purity=purity, boundary_dist=d, n_views=tot,
+                      meta=meta)
 
 
 __all__ = [
@@ -527,4 +544,6 @@ __all__ = [
     "DEFAULT_DT_NORM",
     "DEFAULT_MIN_VIEWS",
     "DEFAULT_DEPTH_TOL",
+    "DEFAULT_EDGE_TOL",
+    "DEFAULT_EDGE_ABS_TOL",
 ]

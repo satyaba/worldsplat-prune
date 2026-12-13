@@ -75,6 +75,24 @@ def test_resize_depth_nearest():
     assert su.resize_depth(d, 2, 2) is d or np.array_equal(su.resize_depth(d, 2, 2), d)
 
 
+def test_read_depth_npy_and_png():
+    import tempfile
+    from pathlib import Path
+    from PIL import Image
+
+    d = np.array([[1.0, 2.0], [3.0, 0.0]], dtype=np.float32)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "d.npy"
+        np.save(p, d)
+        assert np.array_equal(su.read_depth(p), d)
+
+        png = Path(td) / "d.png"
+        Image.fromarray(d.astype(np.uint16)).save(png)
+        out = su.read_depth(png)
+    assert out.shape == (2, 2) and out.dtype == np.float32
+    assert np.array_equal(out, d)
+
+
 if __name__ == "__main__":
     import traceback
 

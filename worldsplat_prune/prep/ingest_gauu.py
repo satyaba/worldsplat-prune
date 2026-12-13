@@ -16,7 +16,7 @@ The *scene* lives at ``<DATASET_ROOT>/gauu/<scene>`` (``images/`` +
 :class:`scene.Scene` reads the COLMAP model directly; ``cameras.json`` /
 ``input.ply`` are convenience artifacts for the evaluator. Labels are class-only
 composite maps (T2, :mod:`worldsplat_prune.frontend.segformer`) consumed by the
-existing ``--label_adapter composite`` path — **no new adapter** ([D27]).
+existing ``--label_adapter composite`` path — **no new adapter** (class-only).
 
 Nothing here imports torch: dataset prep stays CPU-testable
 (``tests/test_ingest_gauu.py``). The heavy ``ckpt2ply`` step belongs to
@@ -43,7 +43,7 @@ from typing import List, Optional, Sequence
 import numpy as np
 from PIL import Image
 
-from ..segment_sam2 import IMAGE_EXTS
+from ..semantic_utils import IMAGE_EXTS
 from . import scene_io as sio
 
 # CityGaussianV2 GauU: drone imagery is rectified -> PINHOLE, no distortion.

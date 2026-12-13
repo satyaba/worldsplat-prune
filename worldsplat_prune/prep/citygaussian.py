@@ -16,7 +16,7 @@ in the SciArt discussion):
   proves it against :func:`worldsplat_prune.prep.scene_io.load_colmap_scene`.
 * the Gaussian PLY -> ``sparse/0/points3D.txt`` + ``points3D.ply``. The initial
   SfM cloud is *not* used once a trained model is loaded, but the loader demands
-  a points file, and the [D31] filter lifts votes onto these 3-D anchors -- the
+  a points file, and the pseudo-label filter lifts votes onto these 3-D anchors -- the
   Gaussian centres are a sensible substitute when the COLMAP points are gone.
 * a ``cfg_args`` stub so ``get_combined_args`` finds a file.
 
@@ -96,8 +96,8 @@ def pose_from_json(entry: dict) -> tuple[np.ndarray, np.ndarray]:
     """
     rot = np.asarray(entry["rotation"], dtype=np.float64)
     pos = np.asarray(entry["position"], dtype=np.float64)
-    R = rot                       # graphdeco stores R_cw (== rot)
-    T = -(rot.T @ pos)            # t_wc = -R_wc @ C
+    R = rot.T                     # `rotation` is c2w; graphdeco stores R_wc
+    T = -(R @ pos)                # t_wc = -R_wc @ C
     return R, T
 
 

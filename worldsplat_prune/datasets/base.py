@@ -37,8 +37,10 @@ class LabelAdapter:
     def load_depth(self, image_name: str):
         """Return a per-view depth map ``float32 [H, W]`` (0 == invalid), or ``None``.
 
-        Optional: used only by the geometry-edge term ([D20]/T2). Adapters with no
-        depth (the 2D front-end) inherit this ``None``, so the edge term is inert.
+        Optional: used by the geometry-edge term (paper §3.3). The primary path
+        uses the rasterizer's rendered inverse depth, so adapters without a
+        depth source inherit ``None`` and the edge term falls back to rendered
+        depth. A dataset-specific adapter (e.g. LiDAR) may override this.
         """
         return None
 

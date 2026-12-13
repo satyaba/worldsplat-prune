@@ -28,7 +28,7 @@ def _overlay(rgb: np.ndarray, label: np.ndarray) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser(description="WorldSplat-Prune label/image alignment check")
     ap.add_argument("--dataset_dir", required=True)
-    ap.add_argument("--adapter", default="replica")
+    ap.add_argument("--adapter", default="composite")
     ap.add_argument("--images_subdir", default="images")
     ap.add_argument("--out", default="worldsplat_align_check")
     ap.add_argument("--n", type=int, default=6)

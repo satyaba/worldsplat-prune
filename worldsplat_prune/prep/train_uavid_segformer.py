@@ -1,4 +1,4 @@
-"""UAVid SegFormer training + GauU adaptation driver (T2, spec §2.2, [D31]).
+"""UAVid SegFormer training + GauU adaptation driver (paper §3.1).
 
 The training half of the class-only front-end: train SegFormer (MiT) on UAVid's
 8 classes, then adapt to GauU by **self-training** — pseudo-label GauU, filter by
@@ -395,7 +395,7 @@ def train(config: str | Path, *, mmseg_dir: str | Path, work_dir: str | Path,
           python: str = sys.executable, dry: bool = False) -> Path:
     """Run ``tools/train.py`` from an mmseg checkout (subprocess).
 
-    ``load_from`` fine-tunes from a checkpoint (the adaptation step, [D31]).
+    ``load_from`` fine-tunes from a checkpoint (the adaptation step, self-training).
     """
     mmseg_dir = Path(mmseg_dir)
     trainer = mmseg_dir / "tools" / "train.py"
@@ -417,7 +417,7 @@ def train(config: str | Path, *, mmseg_dir: str | Path, work_dir: str | Path,
 
 
 # --------------------------------------------------------------------------- #
-# pseudo-label adaptation ([D31]) — pure, CPU-testable                          #
+# pseudo-label adaptation (self-training) — pure, CPU-testable                          #
 # --------------------------------------------------------------------------- #
 def _decode_class(ids: np.ndarray, stride: int = CLASS_ONLY_STRIDE) -> np.ndarray:
     """Class half of a (class-only) composite map."""
@@ -430,7 +430,7 @@ def filter_pseudo_labels(scene_dir: str | Path, labels_dir: str | Path,
                          sparse_subdir: str = "sparse/0", mode: str = "majority",
                          min_votes: int = 2, radius: int = 2,
                          stride: int = CLASS_ONLY_STRIDE) -> dict:
-    """Cross-view/3-D-consistency filter of per-view class maps ([D31], step 4).
+    """Cross-view/3-D-consistency filter of per-view class maps (self-training, step 4).
 
     Lifts each view's class ids onto the COLMAP points, keeps the majority label
     (``>= min_votes``), reprojects the consensus labelling back to every view
