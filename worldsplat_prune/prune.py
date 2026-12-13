@@ -36,6 +36,8 @@ from typing import Optional, Union
 
 import torch
 
+from . import coverage as cov
+
 # Hyperparameters fixed by the paper.
 DEFAULT_BAND = 0.04          # normalized `d_i` threshold == 4 px at dt_norm=100
 DEFAULT_EPSILON = 0.005      # alpha floor (the trainer's prune call)
@@ -43,6 +45,14 @@ DEFAULT_STRENGTH = 0.5       # λ, semantic strength
 DEFAULT_CURVE = 1.0          # γ, purity curve
 DEFAULT_EXTENT_FRAC = 0.1    # max(s) > 0.1 * cameras_extent -> dead
 DEFAULT_KEEP_FRAC = 0.5      # f_0 for classes not listed
+# Refined (coverage-aware) selection defaults.  `paper` mode keeps the
+# original volume score; `coverage` mode switches the first four to area /
+# visibility / voxel redundancy / voxel stratification in the driver.
+DEFAULT_GEOM = "volume"
+DEFAULT_VISIBILITY_FLOOR = 0.2
+DEFAULT_REDUNDANCY_KAPPA = 0.5
+DEFAULT_VOXEL_MULT = 2.0
+DEFAULT_STRATA_MULT = 4.0
 # Composite `(class, instance)` stride; keep in sync with
 # ``worldsplat_prune.datasets.composite.COMPOSITE_STRIDE``. Defined here so this
 # module stays a pure-torch import (no cv2/numpy via the dataset package).
@@ -69,12 +79,29 @@ def semantic_confidence(purity: torch.Tensor, strength: float = DEFAULT_STRENGTH
 
 
 def score_gaussians(alpha, scaling, purity, *, strength=DEFAULT_STRENGTH,
-                    curve=DEFAULT_CURVE, use_purity=True) -> torch.Tensor:
-    """The keep-score: geometry, optionally times the confidence."""
-    geom = geometry_backbone(alpha, scaling)
-    if not use_purity:
-        return geom
-    return geom * semantic_confidence(purity, strength, curve)
+                    curve=DEFAULT_CURVE, use_purity=True,
+                    geom: str = DEFAULT_GEOM,
+                    visibility=None, visibility_weight: float = 0.0,
+                    visibility_floor: float = DEFAULT_VISIBILITY_FLOOR,
+                    redundancy=None) -> torch.Tensor:
+    """The keep-score: geometry, confidence and optional coverage terms.
+
+    ``geom="volume"`` reproduces the paper score ``alpha * s1*s2*s3``.
+    ``geom="area"`` uses the two largest scales (visible-footprint proxy).
+    ``visibility`` is the per-Gaussian front-surface fraction from the vote;
+    ``redundancy`` is the coverage penalty from :mod:`worldsplat_prune.coverage`.
+    """
+    geom_term = cov.footprint(scaling, geom)
+    score = alpha.reshape(-1).to(torch.float32) * geom_term
+    if use_purity:
+        score = score * semantic_confidence(purity, strength, curve)
+    if visibility is not None and float(visibility_weight) > 0.0:
+        v = visibility.reshape(-1).to(torch.float32).clamp(0.0, 1.0)
+        v = float(visibility_floor) + (1.0 - float(visibility_floor)) * v
+        score = score * v.pow(float(visibility_weight))
+    if redundancy is not None:
+        score = score / redundancy.reshape(-1).to(torch.float32).clamp_min(1e-6)
+    return score
 
 
 # --------------------------------------------------------------------------- #
@@ -172,6 +199,20 @@ class PrunePlan:
             "keep_frac": self.meta.get("keep_frac"),
             "keep_frac_class": self.meta.get("keep_frac_class", {}),
             "class_stats": self.class_stats,
+            "selection": {
+                "geom": self.meta.get("geom"),
+                "visibility_weight": self.meta.get("visibility_weight"),
+                "visibility_floor": self.meta.get("visibility_floor"),
+                "redundancy": self.meta.get("redundancy_mode"),
+                "redundancy_kappa": self.meta.get("redundancy_kappa"),
+                "voxel": self.meta.get("voxel"),
+                "voxel_mult": self.meta.get("voxel_mult"),
+                "stratify": self.meta.get("stratify"),
+                "strata_voxel": self.meta.get("strata_voxel"),
+                "strata_mult": self.meta.get("strata_mult"),
+            },
+            "mean_redundancy": self.meta.get("mean_redundancy"),
+            "front_frac_mean": self.meta.get("front_frac_mean"),
         }
 
 
@@ -202,7 +243,19 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
                  dead_extent_frac: float = DEFAULT_EXTENT_FRAC,
                  random_control: bool = False,
                  seed: int = 0,
-                 stride: int = DEFAULT_STRIDE) -> PrunePlan:
+                 stride: int = DEFAULT_STRIDE,
+                 xyz: Optional[torch.Tensor] = None,
+                 geom: str = DEFAULT_GEOM,
+                 visibility: Optional[torch.Tensor] = None,
+                 visibility_weight: float = 0.0,
+                 visibility_floor: float = DEFAULT_VISIBILITY_FLOOR,
+                 redundancy_mode: str = "off",
+                 redundancy_kappa: float = DEFAULT_REDUNDANCY_KAPPA,
+                 voxel: Optional[float] = None,
+                 voxel_mult: float = DEFAULT_VOXEL_MULT,
+                 stratify: str = "off",
+                 strata_voxel: Optional[float] = None,
+                 strata_mult: float = DEFAULT_STRATA_MULT) -> PrunePlan:
     """Plan a pruning pass (paper §3.3–§3.4). Pure tensors; device-agnostic.
 
     Parameters
@@ -228,7 +281,24 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
         Replace the score by noise (the random structure bar).
     stride
         Composite-to-class divisor (``class = seg // stride``).
+    xyz, geom, visibility, visibility_weight, visibility_floor
+        Refined coverage-aware score. ``geom`` is ``volume`` (paper) or
+        ``area`` (visible footprint); ``visibility`` is the vote's front-surface
+        fraction; ``visibility_weight`` enables/fades it.
+    redundancy_mode, redundancy_kappa, voxel, voxel_mult
+        Local redundancy penalty from same-class voxel counts. ``off`` keeps
+        the paper score.
+    stratify, strata_voxel, strata_mult
+        Per-cell budget allocation. ``voxel`` spreads deletions across spatial
+        cells instead of one global top-k per class.
     """
+    if geom not in ("volume", "area"):
+        raise ValueError(f"unknown geom {geom!r} (volume|area)")
+    if redundancy_mode not in ("off", "voxel"):
+        raise ValueError(f"unknown redundancy_mode {redundancy_mode!r} (off|voxel)")
+    if stratify not in ("off", "voxel"):
+        raise ValueError(f"unknown stratify {stratify!r} (off|voxel)")
+
     alpha = alpha.reshape(-1).to(torch.float32)
     scaling = scaling.to(torch.float32)
     d = boundary_dist.reshape(-1).to(torch.float32)
@@ -236,6 +306,7 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
     purity = purity.reshape(-1).to(torch.float32)
     N = int(alpha.shape[0])
     device = alpha.device
+    cls = torch.div(seg, int(stride), rounding_mode="floor")
 
     # ---- (1) band gate --------------------------------------------------- #
     if isinstance(band, Mapping):
@@ -264,21 +335,47 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
     alive = ~dead
 
     # ---- (3) score ------------------------------------------------------- #
+    red_pen = None
+    used_voxel = None
     if random_control:
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
         score = torch.rand(N, generator=gen).to(device)
     else:
-        score = score_gaussians(alpha, scaling, purity, strength=strength,
-                                curve=curve, use_purity=use_purity)
+        if redundancy_mode == "voxel":
+            if xyz is None:
+                raise ValueError("xyz is required when redundancy_mode='voxel'")
+            red_pen, used_voxel = cov.redundancy(
+                xyz, scaling, cls=cls, voxel=voxel,
+                kappa=redundancy_kappa, extent=extent,
+                voxel_mult=voxel_mult)
+        score = score_gaussians(
+            alpha, scaling, purity, strength=strength, curve=curve,
+            use_purity=use_purity, geom=geom, visibility=visibility,
+            visibility_weight=visibility_weight,
+            visibility_floor=visibility_floor, redundancy=red_pen)
 
     # ---- (4) per-class budget ------------------------------------------- #
     table = {int(k): float(v) for k, v in (keep_frac_class or {}).items()}
-    cls = torch.div(seg, int(stride), rounding_mode="floor")
     keep = alive.clone()
     class_stats: list = []
     n_target = 0
     reachable_floor = True
     reachable_ceiling = True
+
+    cell = None
+    strata_size = None
+    if stratify == "voxel":
+        if xyz is None:
+            raise ValueError("xyz is required when stratify='voxel'")
+        if strata_voxel is not None:
+            strata_size = float(strata_voxel)
+        else:
+            base_voxel = (used_voxel if used_voxel is not None
+                          else cov.auto_voxel(scaling, mult=voxel_mult,
+                                              extent=extent))
+            strata_size = max(float(strata_mult) * float(base_voxel),
+                              float(extent) / 256.0)
+        cell, _, _ = cov.voxel_keys(xyz, strata_size, cls=cls)
 
     for c in torch.unique(cls):
         cid = int(c.item())
@@ -299,7 +396,12 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
 
         r_c = min(max(A_c - max(target_c, P_c), 0), C_c)
         if r_c > 0:
-            keep[_delete_lowest(cont_c, score, r_c)] = False
+            if stratify == "voxel":
+                delete_c = cov.stratified_delete(
+                    cont_c, score, cls, {cid: r_c}, cell=cell)
+                keep[delete_c] = False
+            else:
+                keep[_delete_lowest(cont_c, score, r_c)] = False
 
         floor_breach = P_c > target_c
         ceiling_breach = A_c < target_c
@@ -315,6 +417,8 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
             "contested": C_c,
             "deleted": r_c,
             "kept": int((keep & m).sum().item()),
+            "mean_redundancy": (float(red_pen[m].mean().item())
+                                if red_pen is not None else None),
             "floor_breach": bool(floor_breach),
             "ceiling_breach": bool(ceiling_breach),
         })
@@ -323,6 +427,8 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
     n_after = int(keep.sum().item())
     delete_mask = ~keep
 
+    voxel_meta = (float(used_voxel) if used_voxel is not None
+                  else (float(voxel) if voxel is not None else None))
     return PrunePlan(
         keep=keep, delete=delete_mask, band=band_mask, dead=dead,
         protected=protected, contested=contested, score=score,
@@ -337,7 +443,23 @@ def plan_pruning(alpha, scaling, *, boundary_dist, seg, purity,
               "keep_frac_class": table,
               "epsilon": float(epsilon),
               "extent": float(extent), "stride": int(stride),
-              "random_control": bool(random_control)})
+              "random_control": bool(random_control),
+              "geom": geom,
+              "visibility_weight": float(visibility_weight),
+              "visibility_floor": float(visibility_floor),
+              "redundancy_mode": redundancy_mode,
+              "redundancy_kappa": float(redundancy_kappa),
+              "voxel": voxel_meta,
+              "voxel_mult": float(voxel_mult),
+              "stratify": stratify,
+              "strata_voxel": (float(strata_size)
+                               if strata_size is not None else None),
+              "strata_mult": float(strata_mult),
+              "mean_redundancy": (float(red_pen.mean().item())
+                                  if red_pen is not None else None),
+              "front_frac_mean": (float(visibility.reshape(-1).float().mean().item())
+                                  if visibility is not None
+                                  and visibility.numel() > 0 else None)})
 
 
 def jaccard(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -365,4 +487,9 @@ __all__ = [
     "DEFAULT_CURVE",
     "DEFAULT_KEEP_FRAC",
     "DEFAULT_STRIDE",
+    "DEFAULT_GEOM",
+    "DEFAULT_VISIBILITY_FLOOR",
+    "DEFAULT_REDUNDANCY_KAPPA",
+    "DEFAULT_VOXEL_MULT",
+    "DEFAULT_STRATA_MULT",
 ]

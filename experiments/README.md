@@ -107,6 +107,35 @@ python -m experiments.metrics --model-dir "$HOME_DIR/output/my_arm" \
     --label-adapter composite
 ```
 
+### Tagged coverage / recovery manifest
+
+The refined **coverage-aware selection** and **training-free recovery** arms are
+scene-agnostic: run IDs stay neutral (`coverage`, `area`, `semantic`, …) and the
+scene is selected with `--tag`. The tag also prefixes the output dir:
+`<home>/output/<run_id>_<tag>`.
+
+```bash
+python -m experiments.runs --list-coverage --tag sciart
+python -m experiments.runs --coverage coverage --tag sciart
+python -m experiments.runs --all-coverage --tag sciart
+
+python -m experiments.runs --list-recover --tag sciart
+python -m experiments.runs --recover coverage_rec_grow --tag sciart
+python -m experiments.runs --all-recover --tag sciart
+```
+
+Scene-specific data (base model, keep table, recovery classes) lives in the
+`SCENES` registry in `experiments/runs.py`; add a `SceneSpec` to run the same
+matrix on a new scene. The selection ladder is `semantic` → `area` →
+`area_vis` → `area_vis_red` → `coverage`, plus redundancy/voxel sweeps and
+`coverage_nostrata`/`coverage_novis` ablations. Recovery arms include
+`coverage_rec_grow`, `coverage_rec_swap`, `coverage_rec_redist`, and view/hole
+sweeps.
+
+The recovery pass is training-free: it renders a small set of views, finds
+alpha-deficit holes against the original model, and re-adds a few deleted
+Gaussians (default `--recover_growth 0.03`; `swap` keeps the count fixed).
+
 ### Running one method directly
 
 ```bash
@@ -223,6 +252,8 @@ Rows are appended to `$HOME_DIR/output/metrics.csv` (override with `--csv`, or
 ```
 Name, Run ID, Iteration, Train PSNR, Train SSIM, Train LPIPS,
 Test PSNR, Test SSIM, Test LPIPS, Test PSNR band, Test PSNR interior,
+Test PSNR class 2, Test PSNR class 3, Test PSNR class 4,
+Hole rate class 2, Hole rate class 3, Hole rate class 4, Count growth,
 Gauss. count, Train time (min), Eval time (s)
 ```
 

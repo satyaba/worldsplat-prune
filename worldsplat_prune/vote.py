@@ -68,6 +68,10 @@ class VoteBundle:
     boundary_dist: torch.Tensor           # float [N]
     n_views: torch.Tensor                 # long [N]
     meta: dict = field(default_factory=dict)
+    # Fraction of in-frame views where the Gaussian survives the occlusion /
+    # mask filters (1.0 for never-seen Gaussians). Used by the coverage-aware
+    # score; optional so older callers/tests remain valid.
+    front_frac: Optional[torch.Tensor] = None
 
     @property
     def n_gaussians(self) -> int:
@@ -329,6 +333,8 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     n_edge = torch.zeros(N, dtype=torch.long, device=device)
     top1 = torch.zeros(N, dtype=torch.long, device=device)
     top1_cnt = torch.zeros(N, dtype=torch.long, device=device)
+    n_inframe = torch.zeros(N, dtype=torch.long, device=device)
+    n_front = torch.zeros(N, dtype=torch.long, device=device)
 
     if visibility == "render" and render_fn is None:
         render_fn = make_render_fn(gaussians, pipe=pipe, bg=bg)
@@ -408,6 +414,8 @@ def vote_classes_over_views(gaussians, cameras, store, *,
                 continue
             idx = _pixel_index(u, v_all[start:stop], W, H)
             sample_ok = counted & inb_all[start:stop]
+            # Visibility denominator: in-frame members before any filter.
+            n_inframe[start:stop] += sample_ok.to(torch.long)
 
             lab = _gather_flat(flat_label, idx, sample_ok, torch.long)
             dtv = _gather_flat(flat_dt, idx, sample_ok, torch.float32)
@@ -435,6 +443,8 @@ def vote_classes_over_views(gaussians, cameras, store, *,
                 if not counted.any():
                     continue
 
+            # Visibility numerator: samples that survived mask + occlusion.
+            n_front[start:stop] += counted.to(torch.long)
             tot[start:stop] += counted.to(torch.long)
             lab_sel = counted & (lab > 0)
             void_sel = counted & (lab == 0)
@@ -497,6 +507,14 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     else:
         d = d_class
 
+    # Front-surface visibility fraction; never-seen -> 1.0 (do not add an
+    # extra penalty on top of the void purity/mask finalisation).
+    front_frac = torch.where(
+        n_inframe > 0,
+        n_front.to(torch.float32) / n_inframe.clamp_min(1).to(torch.float32),
+        torch.ones(N, dtype=torch.float32, device=device),
+    )
+
     n_labeled = int((seg > 0).sum().item())
     n_seen = int(seen.sum().item())
     if not edge_sources:
@@ -528,10 +546,13 @@ def vote_classes_over_views(gaussians, cameras, store, *,
         "n_visible": n_seen,
         "n_labeled": n_labeled,
         "mean_purity": float(purity[seg > 0].mean()) if n_labeled else 0.0,
+        "n_inframe_total": int(n_inframe.sum().item()),
+        "n_front_total": int(n_front.sum().item()),
+        "mean_front_frac": float(front_frac.mean().item()) if N else 0.0,
     }
 
     return VoteBundle(seg=seg, purity=purity, boundary_dist=d, n_views=tot,
-                      meta=meta)
+                      meta=meta, front_frac=front_frac)
 
 
 __all__ = [

@@ -247,6 +247,32 @@ def test_occlusion_rejects_gaussians_behind_surface():
     assert occl.meta["n_occluded"] == 2
 
 
+def test_front_frac_tracks_occlusion():
+    cam = _real_cam("A", 100, 100)
+    m = np.zeros((100, 100), dtype=np.int32)
+    m[50, 50] = 7
+    store = SemanticStore(_MapAdapter({"A": m}), device="cpu")
+    g = _Gaussians([[0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 5.0]])
+
+    no_occl = V.vote_classes_over_views(g, [cam], store, visibility="project",
+                                        vote="majority", min_views=1,
+                                        occlusion=False)
+    assert no_occl.front_frac.tolist() == [1.0, 1.0, 1.0]
+
+    occl = V.vote_classes_over_views(g, [cam], store, visibility="project",
+                                     vote="majority", min_views=1,
+                                     occlusion=True)
+    assert occl.front_frac.tolist() == [1.0, 0.0, 0.0]
+
+
+def test_front_frac_never_seen_is_one():
+    g, cams, store = _setup()
+    b = V.vote_classes_over_views(g, cams, store, visibility="project",
+                                  vote="majority", min_views=1)
+    # g2 is off-frame -> never in frame -> conservative 1.0
+    assert b.front_frac.tolist() == [1.0, 1.0, 1.0]
+
+
 def test_pixel_min_invdepth():
     u = torch.tensor([50.0, 50.0, 60.0])
     v = torch.tensor([50.0, 50.0, 60.0])

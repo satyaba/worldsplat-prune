@@ -27,6 +27,7 @@ import json
 import math
 import os
 from argparse import ArgumentParser
+from collections import defaultdict
 
 import cv2
 import numpy as np
@@ -186,9 +187,13 @@ def _load_eval_scene_no_images(dataset, iteration):
 
 def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
                    boundary_band, lpips_criterion, bg, *,
-                   backend="inria", images_dir=None):
+                   backend="inria", images_dir=None, per_class=True,
+                   per_class_lpips=False, classes=None):
     psnrs, ssims, lpipss = [], [], []
     psnrs_b, lpipss_b, psnrs_i, lpipss_i = [], [], [], []
+    psnr_class = defaultdict(list)
+    lpips_class = defaultdict(list)
+    pixels_class = defaultdict(int)
     n_band = 0
 
     with torch.no_grad():
@@ -220,17 +225,35 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
             sem = store.get(v.image_name, H, W)
             if sem is None:
                 continue
-            band = _band_mask(sem["label"].cpu().numpy(), boundary_band)
-            if not band.any():
-                continue
-            n_band += 1
-            bt = torch.as_tensor(band, device=img.device)
-            inv = ~bt
-            psnrs_b.append(_psnr_masked(img, gt, bt))
-            psnrs_i.append(_psnr_masked(img, gt, inv))
-            # zero the complement in BOTH images so LPIPS sees only the region
-            lpipss_b.append(lpips_criterion((img * bt)[None], (gt * bt)[None]).item())
-            lpipss_i.append(lpips_criterion((img * inv)[None], (gt * inv)[None]).item())
+            label_np = sem["label"].cpu().numpy()
+            dt_np = sem["dt"].cpu().numpy()
+            band = _band_mask(label_np, boundary_band)
+            if band.any():
+                n_band += 1
+                bt = torch.as_tensor(band, device=img.device)
+                inv = ~bt
+                psnrs_b.append(_psnr_masked(img, gt, bt))
+                psnrs_i.append(_psnr_masked(img, gt, inv))
+                # zero the complement in BOTH images so LPIPS sees only the region
+                lpipss_b.append(lpips_criterion((img * bt)[None], (gt * bt)[None]).item())
+                lpipss_i.append(lpips_criterion((img * inv)[None], (gt * inv)[None]).item())
+
+            if per_class:
+                cls_np = (label_np // 10000).astype(np.int64)
+                if classes is None:
+                    class_ids = sorted(set(np.unique(cls_np).tolist()) - {0})
+                else:
+                    class_ids = [int(c) for c in classes if int(c) != 0]
+                for c in class_ids:
+                    mask = (cls_np == int(c)) & (dt_np > boundary_band)
+                    if not mask.any():
+                        continue
+                    mt = torch.as_tensor(mask, device=img.device)
+                    psnr_class[int(c)].append(_psnr_masked(img, gt, mt))
+                    pixels_class[int(c)] += int(mask.sum())
+                    if per_class_lpips:
+                        lpips_class[int(c)].append(
+                            lpips_criterion((img * mt)[None], (gt * mt)[None]).item())
 
     metrics = {
         "num_views": len(views),
@@ -243,6 +266,14 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
         "lpips_interior": _mean(lpipss_i),
         "num_band_views": n_band,
     }
+    if psnrs:
+        metrics["psnr_p10"] = float(np.percentile(psnrs, 10))
+        metrics["psnr_min"] = float(np.min(psnrs))
+    for c, vals in psnr_class.items():
+        metrics[f"psnr_class_{c}"] = _mean(vals)
+        metrics[f"pixels_class_{c}"] = int(pixels_class[c])
+        if per_class_lpips:
+            metrics[f"lpips_class_{c}"] = _mean(lpips_class[c])
 
     def _f(x):
         return "n/a" if x is None else f"{x:.3f}"
@@ -253,13 +284,18 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
         print(f"  boundary: PSNR {_f(metrics['psnr_boundary'])} | LPIPS {_f(metrics['lpips_boundary'])} "
               f"| interior: PSNR {_f(metrics['psnr_interior'])} | LPIPS {_f(metrics['lpips_interior'])} "
               f"({n_band}/{len(views)} views with labels)")
+    if per_class and psnr_class:
+        parts = [f"c{c}:{_f(metrics[f'psnr_class_{c}'])}"
+                 for c in sorted(psnr_class)]
+        print("  per-class PSNR: " + " ".join(parts))
     return metrics
 
 
 def run(dataset, iteration, pipe, skip_train, skip_test, boundary_band,
         json_out=None, lpips_net=DEFAULT_LPIPS_NET,
         adapter_name="composite", label_dir="",
-        backend="inria", no_images=False):
+        backend="inria", no_images=False,
+        per_class=True, per_class_lpips=False, classes=None):
     # HLOC/COLMAP scenes here have no depth: force depth mode off.
     dataset.depths = ""
     _fill_model_defaults(dataset)
@@ -311,7 +347,9 @@ def run(dataset, iteration, pipe, skip_train, skip_test, boundary_band,
         results["splits"][name] = evaluate_split(
             gaussians, scene, dataset, pipe, cams, name, store, boundary_band,
             criterion, bg, backend=backend,
-            images_dir=os.path.join(dataset.source_path, dataset.images))
+            images_dir=os.path.join(dataset.source_path, dataset.images),
+            per_class=per_class, per_class_lpips=per_class_lpips,
+            classes=classes)
 
     print(f"[eval] gaussians: {results['gaussians']}")
     if json_out:
@@ -353,6 +391,13 @@ if __name__ == "__main__":
     parser.add_argument("--no_images", action="store_true",
                         help="build cameras from sparse/0 (MiniCam) and load GT "
                              "frames on demand instead of loading every image")
+    parser.add_argument("--no_per_class", action="store_true",
+                        help="disable per-class interior PSNR")
+    parser.add_argument("--per_class_lpips", action="store_true",
+                        help="also compute per-class LPIPS (slower)")
+    parser.add_argument("--classes", default=None, type=str,
+                        help="comma-separated class ids for per-class metrics "
+                             "(default: all present, excluding void)")
     # Label source for the band/interior split. Defaults are None so
     # get_combined_args lets the values saved in cfg_args at train time win;
     # fall back to the composite (class-only) adapter when neither source is
@@ -367,9 +412,14 @@ if __name__ == "__main__":
     safe_state(args.quiet)
     adapter_name = getattr(args, "label_adapter", None)
     label_dir = getattr(args, "label_dir", None)
+    classes = None
+    if getattr(args, "classes", None):
+        classes = [int(x) for x in str(args.classes).split(",") if x.strip()]
     run(model.extract(args), args.iteration, pipeline.extract(args),
         args.skip_train, args.skip_test, args.boundary_band,
         args.json_out or None, args.lpips_net,
         adapter_name=adapter_name or "composite",
         label_dir=label_dir or "",
-        backend=args.backend, no_images=args.no_images)
+        backend=args.backend, no_images=args.no_images,
+        per_class=not args.no_per_class,
+        per_class_lpips=args.per_class_lpips, classes=classes)

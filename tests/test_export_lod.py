@@ -70,6 +70,23 @@ def test_manifest_deterministic_random_control():
     assert [p.keep.tolist() for _, p in f1] == [p.keep.tolist() for _, p in f2]
 
 
+def test_plan_lod_family_coverage_kwargs():
+    n = 4
+    seg = torch.tensor([1 * STRIDE] * n)
+    alpha, scaling, d, _, purity = _tensors(n, seg=seg)
+    xyz = torch.tensor([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0],
+                        [10.0, 0.0, 0.0], [10.1, 0.0, 0.0]])
+    fam = E.plan_lod_family(alpha, scaling, boundary_dist=d, seg=seg,
+                            purity=purity, extent=100.0, budgets=(0.5,),
+                            xyz=xyz, geom="area", stratify="voxel",
+                            strata_voxel=1.0, redundancy_mode="off")
+    b, plan = fam[0]
+    assert b == 0.5
+    assert plan.meta["geom"] == "area"
+    assert plan.meta["stratify"] == "voxel"
+    assert plan.n_after == 2
+
+
 # --------------------------------------------------------------------------- #
 # histogram                                                                     #
 # --------------------------------------------------------------------------- #

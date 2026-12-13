@@ -33,6 +33,7 @@ import os
 import shutil
 from typing import Optional, Sequence
 
+import numpy as np
 import torch
 
 from .prune import DEFAULT_BAND, DEFAULT_STRIDE, plan_pruning
@@ -148,10 +149,13 @@ def export_lod_family(dataset, iteration, pipe, a, *, out_dir,
     n_before = int(bundle.n_gaussians)
     it = int(scene.loaded_iter)
 
+    plan_kwargs = _plan_kwargs(a)
+    plan_kwargs.update(xyz=gaussians.get_xyz,
+                       visibility=getattr(bundle, "front_frac", None))
     family = plan_lod_family(
         gaussians.get_opacity, gaussians.get_scaling,
         boundary_dist=bundle.boundary_dist, seg=bundle.seg, purity=bundle.purity,
-        extent=scene.cameras_extent, budgets=budgets, **_plan_kwargs(a))
+        extent=scene.cameras_extent, budgets=budgets, **plan_kwargs)
 
     band_spec = _resolve_band(a)
     if isinstance(band_spec, dict):
@@ -185,6 +189,22 @@ def export_lod_family(dataset, iteration, pipe, a, *, out_dir,
         # a valid model dir needs the trained cfg for eval_worldsplat to read
         if os.path.exists(cfg_src):
             shutil.copyfile(cfg_src, os.path.join(level_dir, "cfg_args"))
+        if getattr(a, "save_indices", True):
+            keep_idx = torch.nonzero(plan.keep, as_tuple=False).squeeze(1)
+            np.save(os.path.join(level_dir, "keep_indices.npy"),
+                    keep_idx.detach().cpu().numpy())
+            np.save(os.path.join(level_dir, "keep_mask.npy"),
+                    plan.keep.detach().cpu().numpy())
+            payload = {
+                "seg": bundle.seg.detach().cpu().numpy(),
+                "purity": bundle.purity.detach().cpu().numpy(),
+                "boundary_dist": bundle.boundary_dist.detach().cpu().numpy(),
+                "n_views": bundle.n_views.detach().cpu().numpy(),
+            }
+            if getattr(bundle, "front_frac", None) is not None:
+                payload["front_frac"] = bundle.front_frac.detach().cpu().numpy()
+            np.savez_compressed(os.path.join(level_dir, "vote_bundle.npz"),
+                                **payload)
         print(f"[lod] {lod_dirname(b)}: {plan.n_after} gaussians "
               f"(target {plan.n_target}) -> {ply_path}")
 

@@ -223,6 +223,102 @@ def test_build_lod_cmd():
     assert runs.build_lod_cmd("/b", "/o").count("--budgets") == 1
 
 
+# --------------------------------------------------------------------------- #
+# tagged coverage / recovery manifests                                          #
+# --------------------------------------------------------------------------- #
+def test_coverage_manifest_well_formed():
+    assert runs.COVERAGE_RUNS, "coverage manifest is empty"
+    for key, s in runs.COVERAGE_RUNS.items():
+        assert key == s.key
+        assert s.tag in runs.SCENES
+        scene = runs.SCENES[s.tag]
+        assert s.base == scene.base
+        assert s.keep_frac_class == scene.keep_frac_class
+    assert "coverage_sciart" in runs.COVERAGE_RUNS
+    assert "semantic_sciart" in runs.COVERAGE_RUNS
+
+
+def test_coverage_cmd_ladder():
+    base, out = "/b", "/o"
+    sem = runs.COVERAGE_RUNS["semantic_sciart"]
+    sem_cmd = runs.build_prune_cmd(sem, base, out)
+    assert "--method" not in sem_cmd
+    assert "--score_geom" not in sem_cmd
+    assert "--stratify" not in sem_cmd
+
+    cov = runs.COVERAGE_RUNS["coverage_sciart"]
+    cmd = runs.build_prune_cmd(cov, base, out)
+    assert cmd[cmd.index("--method") + 1] == "coverage"
+    assert cmd[cmd.index("--score_geom") + 1] == "area"
+    assert cmd[cmd.index("--visibility_weight") + 1] == "1"
+    assert cmd[cmd.index("--redundancy") + 1] == "voxel"
+    assert cmd[cmd.index("--stratify") + 1] == "voxel"
+
+    nostrata = runs.COVERAGE_RUNS["coverage_nostrata_sciart"]
+    assert runs.build_prune_cmd(nostrata, base, out)[
+        runs.build_prune_cmd(nostrata, base, out).index("--stratify") + 1] == "off"
+
+    k01 = runs.COVERAGE_RUNS["coverage_k01_sciart"]
+    assert runs.build_prune_cmd(k01, base, out)[
+        runs.build_prune_cmd(k01, base, out).index("--redundancy_kappa") + 1] == "0.1"
+
+
+def test_recovery_manifest_well_formed():
+    assert runs.RECOVER_RUNS, "recovery manifest is empty"
+    for key, s in runs.RECOVER_RUNS.items():
+        assert key == s.key
+        assert f"{s.prune_run_id}_{s.tag}" in runs.COVERAGE_RUNS
+    assert "coverage_rec_grow_sciart" in runs.RECOVER_RUNS
+
+
+def test_build_recover_cmd_flags():
+    s = runs.RECOVER_RUNS["coverage_rec_grow_sciart"]
+    cmd = runs.build_recover_cmd(s, "/base", "/pruned", "/out",
+                                 source_path="/data")
+    assert cmd[1] == "recover_model.py"
+    assert cmd[cmd.index("--pruned_dir") + 1] == "/pruned"
+    assert cmd[cmd.index("--out_dir") + 1] == "/out"
+    assert cmd[cmd.index("--recover_budget") + 1] == "grow"
+    assert cmd[cmd.index("--recover_classes") + 1] == "2,3,4"
+    assert cmd[cmd.index("--source_path") + 1] == "/data"
+    assert "--no_images" in cmd
+
+    swap = runs.RECOVER_RUNS["coverage_rec_swap_sciart"]
+    assert runs.build_recover_cmd(swap, "/b", "/p", "/o")[
+        runs.build_recover_cmd(swap, "/b", "/p", "/o").index("--recover_budget") + 1
+    ] == "swap"
+
+
+def test_tagged_paths():
+    spec = runs.COVERAGE_RUNS["coverage_sciart"]
+    assert str(runs.prune_dir(spec, home_dir="/h")).replace("\\", "/") == \
+        "/h/output/coverage_sciart"
+    out = runs.run_coverage_by_id("coverage", tag="sciart", home_dir="/h",
+                                  dry=True)
+    assert str(out).replace("\\", "/").endswith("coverage_sciart")
+    rec = runs.run_recover_by_id("coverage_rec_grow", tag="sciart",
+                                 home_dir="/h", dry=True)
+    assert str(rec).replace("\\", "/").endswith("coverage_rec_grow_sciart")
+
+
+def test_to_row_recovery_and_per_class_columns():
+    data = {
+        "run_dir": "/out/x", "iteration": 30000, "gaussians": 100,
+        "splits": {"test": {"psnr": 28.0, "ssim": 0.8, "lpips": 0.3,
+                            "psnr_class_2": 25.0, "psnr_class_3": 24.0}},
+        "recovery": {"counts": {"growth": 0.02},
+                     "per_class": {"2": {"hole_rate_last": 0.03}}},
+    }
+    row = to_row(data)
+    assert row["Test PSNR class 2"] == 25.0
+    assert row["Test PSNR class 3"] == 24.0
+    assert row["Test PSNR class 4"] is None
+    assert row["Hole rate class 2"] == 0.03
+    assert row["Hole rate class 3"] is None
+    assert row["Count growth"] == 0.02
+    assert set(row) == set(CSV_COLUMNS)
+
+
 if __name__ == "__main__":
     import traceback
 

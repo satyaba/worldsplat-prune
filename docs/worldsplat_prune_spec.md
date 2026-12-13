@@ -258,6 +258,29 @@ Code: `eval_worldsplat.py`, `experiments/metrics.py`,
 | evaluation | `eval_worldsplat.py` |
 | ablation manifest | `experiments/runs.py` |
 
+### 6.1 Refined coverage mode and training-free recovery (extension)
+
+The paper path is unchanged (`--method paper`).  An opt-in refinement targets
+the holes left in aggressively pruned classes:
+
+- **`--method coverage`** switches the geometric term from 3D volume
+  (`s1*s2*s3`) to visible footprint (`s1*s2`), multiplies by the vote's
+  per-Gaussian front-surface fraction (`front_frac`), divides by a same-class
+  voxel-redundancy penalty, and allocates the per-class deletion budget per
+  spatial cell (`--stratify voxel`).  The individual switches
+  (`--score_geom`, `--visibility_weight`, `--redundancy`, `--redundancy_kappa`,
+  `--voxel`, `--stratify`, `--strata_voxel`) remain available for ablations.
+- **`recover_model.py`** is a training-free recovery pass: it renders a small
+  set of views of the original and pruned models, finds alpha-deficit holes,
+  projects the deleted reserve into them, and re-adds the highest-gain donors
+  (default `--recover_growth 0.03`; `--recover_budget swap` keeps the count
+  fixed).  No gradients or retraining are used.
+- **`diagnose_holes.py`** reports per-class alpha-deficit / coverage-ratio
+  diagnostics against the original model.
+- The experiment harness exposes neutral run IDs with a scene `tag`:
+  `COVERAGE_RUNS` / `RECOVER_RUNS` in `experiments/runs.py`; the scene data
+  lives in the `SCENES` registry.
+
 ---
 
 ## 7. Removed legacy alternatives

@@ -30,6 +30,7 @@ import os
 import shutil
 from argparse import ArgumentParser
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -76,7 +77,9 @@ def _subset_model(src: GaussianModel, keep: torch.Tensor) -> GaussianModel:
 
 def _default_tag(a) -> str:
     kind = "random" if a.random else (
-        "geom" if (a.no_band and a.no_purity) else "semantic")
+        "geom" if (a.no_band and a.no_purity) else
+        ("coverage" if getattr(a, "method", "paper") == "coverage"
+         else "semantic"))
     return f"pruned_{kind}_k{a.keep_frac:g}"
 
 
@@ -187,16 +190,29 @@ def _plan_kwargs(a) -> dict:
         use_band=(not a.no_band) and (not a.random),
         use_purity=(not a.no_purity), random_control=a.random,
         seed=a.seed, band=_resolve_band(a),
-        keep_frac_class=getattr(a, "keep_frac_class", None))
+        keep_frac_class=getattr(a, "keep_frac_class", None),
+        geom=getattr(a, "score_geom", "volume"),
+        visibility_weight=getattr(a, "visibility_weight", 0.0),
+        visibility_floor=getattr(a, "visibility_floor", 0.2),
+        redundancy_mode=getattr(a, "redundancy", "off"),
+        redundancy_kappa=getattr(a, "redundancy_kappa", 0.5),
+        voxel=getattr(a, "voxel", None),
+        voxel_mult=getattr(a, "voxel_mult", 2.0),
+        stratify=getattr(a, "stratify", "off"),
+        strata_voxel=getattr(a, "strata_voxel", None),
+        strata_mult=getattr(a, "strata_mult", 4.0))
 
 
 def run(dataset, iteration, pipe, a, out_dir=None) -> dict:
     gaussians, scene, bundle = load_and_vote(dataset, iteration, pipe, a)
 
+    plan_kwargs = _plan_kwargs(a)
+    plan_kwargs.update(xyz=gaussians.get_xyz,
+                       visibility=getattr(bundle, "front_frac", None))
     plan = prune_mod.plan_pruning(
         gaussians.get_opacity, gaussians.get_scaling,
         boundary_dist=bundle.boundary_dist, seg=bundle.seg, purity=bundle.purity,
-        extent=scene.cameras_extent, keep_frac=a.keep_frac, **_plan_kwargs(a))
+        extent=scene.cameras_extent, keep_frac=a.keep_frac, **plan_kwargs)
 
     report = plan.report()
     report["vote"] = {k: bundle.meta.get(k) for k in
@@ -217,6 +233,22 @@ def run(dataset, iteration, pipe, a, out_dir=None) -> dict:
         cfg_src = os.path.join(dataset.model_path, "cfg_args")
         if os.path.exists(cfg_src):
             shutil.copyfile(cfg_src, os.path.join(out_dir, "cfg_args"))
+        if getattr(a, "save_indices", True):
+            keep_idx = torch.nonzero(plan.keep, as_tuple=False).squeeze(1)
+            np.save(os.path.join(out_dir, "keep_indices.npy"),
+                    keep_idx.detach().cpu().numpy())
+            np.save(os.path.join(out_dir, "keep_mask.npy"),
+                    plan.keep.detach().cpu().numpy())
+            payload = {
+                "seg": bundle.seg.detach().cpu().numpy(),
+                "purity": bundle.purity.detach().cpu().numpy(),
+                "boundary_dist": bundle.boundary_dist.detach().cpu().numpy(),
+                "n_views": bundle.n_views.detach().cpu().numpy(),
+            }
+            if getattr(bundle, "front_frac", None) is not None:
+                payload["front_frac"] = bundle.front_frac.detach().cpu().numpy()
+            np.savez_compressed(os.path.join(out_dir, "vote_bundle.npz"),
+                                **payload)
         with open(os.path.join(out_dir, "prune_report.json"), "w") as f:
             json.dump(report, f, indent=2)
         print(f"[prune] wrote {out_dir} "
@@ -281,6 +313,37 @@ if __name__ == "__main__":
     parser.add_argument("--epsilon", default=None, type=float)
     parser.add_argument("--strength", default=None, type=float)
     parser.add_argument("--curve", default=None, type=float)
+    # coverage-aware selection (opt-in; `paper` is the default)
+    parser.add_argument("--method", default=None, choices=["paper", "coverage"],
+                        help="paper = original volume score; coverage = "
+                             "footprint + visibility + redundancy + strata")
+    parser.add_argument("--score_geom", default=None, choices=["volume", "area"],
+                        help="geometric score term (default: volume for paper, "
+                             "area for coverage)")
+    parser.add_argument("--visibility_weight", default=None, type=float,
+                        help="weight of the vote's front-surface fraction "
+                             "(0 disables; coverage default 1)")
+    parser.add_argument("--visibility_floor", default=None, type=float,
+                        help="floor for the visibility multiplier (default 0.2)")
+    parser.add_argument("--redundancy", default=None, choices=["off", "voxel"],
+                        help="local redundancy penalty (coverage default voxel)")
+    parser.add_argument("--redundancy_kappa", default=None, type=float,
+                        help="redundancy penalty strength (default 0.5)")
+    parser.add_argument("--voxel_mult", default=None, type=float,
+                        help="auto voxel = voxel_mult * median(largest scale) "
+                             "(default 2.0)")
+    parser.add_argument("--voxel", default=None, type=float,
+                        help="explicit redundancy voxel size in world units")
+    parser.add_argument("--stratify", default=None, choices=["off", "voxel"],
+                        help="per-cell budget allocation (coverage default voxel)")
+    parser.add_argument("--strata_mult", default=None, type=float,
+                        help="strata voxel = strata_mult * redundancy voxel "
+                             "(default 4.0)")
+    parser.add_argument("--strata_voxel", default=None, type=float,
+                        help="explicit stratification cell size in world units")
+    parser.add_argument("--no_save_indices", action="store_true",
+                        help="do not write keep_indices.npy/keep_mask.npy "
+                             "(recovery needs them)")
     parser.add_argument("--no_band", action="store_true")
     parser.add_argument("--no_purity", action="store_true")
     parser.add_argument("--random", action="store_true",
@@ -311,6 +374,22 @@ if __name__ == "__main__":
     _d("edge_abs_tol", su.DEFAULT_EDGE_ABS_TOL)
     _d("band", prune_mod.DEFAULT_BAND); _d("epsilon", prune_mod.DEFAULT_EPSILON)
     _d("strength", prune_mod.DEFAULT_STRENGTH); _d("curve", prune_mod.DEFAULT_CURVE)
+    _d("method", "paper")
+    if args.method == "coverage":
+        _d("score_geom", "area")
+        _d("visibility_weight", 1.0)
+        _d("redundancy", "voxel")
+        _d("stratify", "voxel")
+    else:
+        _d("score_geom", "volume")
+        _d("visibility_weight", 0.0)
+        _d("redundancy", "off")
+        _d("stratify", "off")
+    _d("visibility_floor", 0.2)
+    _d("redundancy_kappa", 0.5)
+    _d("voxel_mult", 2.0)
+    _d("strata_mult", 4.0)
+    args.save_indices = not args.no_save_indices
     args.label_adapter = args.label_adapter or "composite"
     args.keep_frac_class = prune_mod.parse_band_class(args.keep_frac_class) or None
 

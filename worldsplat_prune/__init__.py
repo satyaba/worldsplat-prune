@@ -17,5 +17,7 @@ __all__ = [
     "verify_alignment",
     "vote",
     "prune",
+    "coverage",
+    "recovery",
     "export_lod",
 ]

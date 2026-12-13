@@ -38,6 +38,9 @@ CSV_COLUMNS = [
     "Train PSNR", "Train SSIM", "Train LPIPS",
     "Test PSNR", "Test SSIM", "Test LPIPS",
     "Test PSNR band", "Test PSNR interior",
+    "Test PSNR class 2", "Test PSNR class 3", "Test PSNR class 4",
+    "Hole rate class 2", "Hole rate class 3", "Hole rate class 4",
+    "Count growth",
     "Gauss. count",
     "Train time (min)", "Eval time (s)",
 ]
@@ -66,6 +69,15 @@ def to_row(data: dict, run_id: Optional[str] = None, name: Optional[str] = None)
     te = data.get("splits", {}).get("test", {})
     train_s = data.get("train_seconds")
     eval_s = data.get("eval_seconds")
+    rec = data.get("recovery", {}) or {}
+    per_class = rec.get("per_class", {}) or {}
+
+    def _class_psnr(c):
+        return _round(te.get(f"psnr_class_{c}"), 2)
+
+    def _hole(c):
+        return _round((per_class.get(str(c), {}) or {}).get("hole_rate_last"), 4)
+
     return {
         "Name": name or "",
         "Run ID": run_id or Path(data.get("run_dir", "")).name,
@@ -78,6 +90,13 @@ def to_row(data: dict, run_id: Optional[str] = None, name: Optional[str] = None)
         "Test LPIPS": _round(te.get("lpips"), 4),
         "Test PSNR band": _round(te.get("psnr_boundary"), 2),
         "Test PSNR interior": _round(te.get("psnr_interior"), 2),
+        "Test PSNR class 2": _class_psnr(2),
+        "Test PSNR class 3": _class_psnr(3),
+        "Test PSNR class 4": _class_psnr(4),
+        "Hole rate class 2": _hole(2),
+        "Hole rate class 3": _hole(3),
+        "Hole rate class 4": _hole(4),
+        "Count growth": _round((rec.get("counts", {}) or {}).get("growth"), 4),
         "Gauss. count": data.get("gaussians"),
         "Train time (min)": _round(train_s / 60.0, 2) if train_s else "",
         "Eval time (s)": _round(eval_s, 1) if eval_s else "",
@@ -104,7 +123,9 @@ def extract_one(model_dir: str | Path, *, iteration: int = -1,
                 workdir_root: str = "/content", skip_prepare: bool = False,
                 lpips_net: str = "vgg", dry: bool = False,
                 label_adapter: Optional[str] = None,
-                label_dir: Optional[str] = None) -> Optional[dict]:
+                label_dir: Optional[str] = None,
+                source_path: Optional[str] = None,
+                no_images: bool = False) -> Optional[dict]:
     """Evaluate ``model_dir`` and (optionally) append a CSV row. Returns the row.
 
     ``label_adapter``/``label_dir`` optionally override the label source used for
@@ -122,6 +143,10 @@ def extract_one(model_dir: str | Path, *, iteration: int = -1,
         cmd += ["--label_adapter", str(label_adapter)]
     if label_dir:
         cmd += ["--label_dir", str(label_dir)]
+    if source_path:
+        cmd += ["--source_path", str(source_path)]
+    if no_images:
+        cmd += ["--no_images"]
     print(f"[metrics] eval: {' '.join(cmd)}")
     if dry:
         return None
@@ -130,6 +155,12 @@ def extract_one(model_dir: str | Path, *, iteration: int = -1,
     eval_seconds = time.perf_counter() - t0
 
     data = json.loads(tmp.read_text())
+    rec_path = Path(model_dir) / "recovery_report.json"
+    if rec_path.exists():
+        try:
+            data["recovery"] = json.loads(rec_path.read_text())
+        except (OSError, ValueError):
+            pass
     data["eval_seconds"] = eval_seconds
     data["train_seconds"] = _read_train_seconds(model_dir)
     row = to_row(data, run_id=run_id, name=name)

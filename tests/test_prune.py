@@ -209,6 +209,77 @@ def test_parse_band_class_pairs_and_json():
         os.remove(path)
 
 
+# --------------------------------------------------------------------------- #
+# coverage-aware selection                                                      #
+# --------------------------------------------------------------------------- #
+def test_area_score_keeps_flat_over_blob():
+    # flat disk: area 4, volume 0.04; blob: area 2.25, volume 3.375
+    seg = torch.tensor([1 * STRIDE + 1, 1 * STRIDE + 1])
+    purity = torch.ones(2)
+    d = torch.full((2,), 0.5)
+    alpha = torch.ones(2)
+    scaling = torch.tensor([[2.0, 2.0, 0.01], [1.5, 1.5, 1.5]])
+    area = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5, extent=100.0,
+                 geom="area")
+    vol = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5, extent=100.0,
+                geom="volume")
+    assert area.keep.tolist() == [True, False]
+    assert vol.keep.tolist() == [False, True]
+
+
+def test_visibility_prefers_front_surface():
+    seg = torch.tensor([1 * STRIDE + 1, 1 * STRIDE + 1])
+    purity = torch.ones(2)
+    d = torch.full((2,), 0.5)
+    alpha = torch.ones(2)
+    scaling = torch.ones(2, 3)
+    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5, extent=100.0,
+                 geom="area", visibility=torch.tensor([1.0, 0.0]),
+                 visibility_weight=1.0, visibility_floor=0.2)
+    assert plan.keep.tolist() == [True, False]
+
+
+def test_redundancy_prefers_isolated():
+    seg = torch.tensor([1 * STRIDE + 1] * 3)
+    purity = torch.ones(3)
+    d = torch.full((3,), 0.5)
+    alpha = torch.ones(3)
+    scaling = torch.ones(3, 3)
+    xyz = torch.tensor([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0],
+                        [10.0, 0.0, 0.0]])
+    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.34, extent=100.0,
+                 geom="area", xyz=xyz, redundancy_mode="voxel",
+                 redundancy_kappa=0.5, voxel=1.0)
+    assert plan.keep.tolist() == [False, False, True]
+
+
+def test_stratified_budget_spreads_deletions():
+    seg = torch.tensor([1 * STRIDE + 1] * 4)
+    purity = torch.ones(4)
+    d = torch.full((4,), 0.5)
+    alpha = torch.tensor([0.1, 0.2, 1.0, 2.0])
+    scaling = torch.ones(4, 3)
+    xyz = torch.tensor([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0],
+                        [10.0, 0.0, 0.0], [10.1, 0.0, 0.0]])
+    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5, extent=100.0,
+                 geom="area", xyz=xyz, stratify="voxel",
+                 strata_voxel=1.0, redundancy_mode="off")
+    # global top-k would delete both low-score points in cell 0; stratified
+    # deletes one from each cell
+    assert plan.keep.tolist() == [False, True, False, True]
+
+
+def test_selection_defaults_preserve_paper():
+    seg, purity, d, alpha, scaling = _inputs(4, purity=[1.0, 1.0, 0.0, 0.0])
+    plan = _plan(seg, purity, d, alpha, scaling, keep_frac=0.5)
+    assert plan.meta["geom"] == "volume"
+    assert plan.meta["redundancy_mode"] == "off"
+    assert plan.meta["stratify"] == "off"
+    rep = plan.report()
+    assert rep["selection"]["geom"] == "volume"
+    assert rep["selection"]["stratify"] == "off"
+
+
 if __name__ == "__main__":
     import traceback
 
