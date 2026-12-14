@@ -1856,6 +1856,9 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
     # Lock before setup: a second runner must not rebuild extensions or reset
     # the Drive ledger while the first one is working.
     with RunnerLock(cfg):
+        # Reload after taking the lock: another runner may have finished while
+        # this process was starting.
+        state = State(cfg)
         # Setup is idempotent: extension imports, model/dataset checks and the
         # provenance refresh are all cheap after the first call.  It must run on
         # a fresh VM even when the state file already exists on Drive.
@@ -1941,6 +1944,7 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
     state = State(cfg)
     _ensure_drive(cfg)
     with RunnerLock(cfg):
+        state = State(cfg)
         for u in build_units(cfg):
             if u.kind == "eval":
                 continue
@@ -1966,6 +1970,7 @@ def cmd_eval(cfg: Config, args: argparse.Namespace) -> int:
     heartbeat = Heartbeat(cfg)
     ok = True
     with RunnerLock(cfg):
+        state = State(cfg)
         state, _ = setup(cfg, state)
         _write_status(cfg, state)
         units = [u for u in build_units(cfg) if u.kind == "eval"]
