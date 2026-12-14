@@ -1026,6 +1026,10 @@ def _ensure_extensions(cfg: Config) -> None:
     _sh([cfg.python, "-m", "pip", "install", "-q", "plyfile",
          "opencv-python", "joblib", "gsplat"], cwd=REPO_ROOT,
         env=cfg.env(), capture=False)
+    # The first check may have failed only because a Python dependency
+    # (plyfile/cv2) was missing; the compiled extensions can already be fine.
+    if _check_extensions(cfg):
+        return
 
     submodules = REPO_ROOT / "submodules"
     submodules.mkdir(parents=True, exist_ok=True)
