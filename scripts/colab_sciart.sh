@@ -18,6 +18,9 @@ JOB_DIR="${DRIVE_HOME%/}/sciart/job"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOOTSTRAP="${REPO_ROOT}/scripts/sciart_bootstrap.py"
 PHASE="${SCIART_PHASE:-tier0}"
+# Use the branch you are actually on unless explicitly overridden.  This keeps
+# `start` working before the headless branch is merged.
+SCIART_BRANCH="${SCIART_BRANCH:-$(git -C "${REPO_ROOT}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)}"
 STATUS_LOCAL="${TMPDIR:-/tmp}/sciart_status.md"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -148,7 +151,7 @@ environment:
   SCIART_SESSION     default: sciart
   SCIART_DRIVE_HOME  default: /content/drive/MyDrive/Magister/Thesis/Script
   SCIART_PHASE       default: tier0 (smoke|tier0|tier1|full|selection|recovery)
-  SCIART_BRANCH      default: simplify/paper-method
+  SCIART_BRANCH      default: current git branch
   SCIART_GPU         default: L4
 EOF
 }
