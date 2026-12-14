@@ -1512,7 +1512,14 @@ class RunnerLock:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise RuntimeError(
-                f"another supervisor holds {self.cfg.lock_local}")
+                f"another supervisor is already running on this VM and holds "
+                f"{self.cfg.lock_local}.\n"
+                "Stop the old session first, then start a fresh one:\n"
+                "  ./scripts/colab_sciart.sh stop        # or: colab stop -s <session>\n"
+                "  SCIART_BRANCH=feat/sciart-headless SCIART_PHASE=smoke "
+                "./scripts/colab_sciart.sh resume L4\n"
+                "A leftover runner.lock file is harmless by itself; only a live "
+                "process holding the flock blocks a new runner.")
         existing = _read_json(self.cfg.runner_drive, default={}) or {}
         hb = _parse_time(existing.get("heartbeat"))
         if existing.get("state") == "stopped":
