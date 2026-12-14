@@ -741,7 +741,14 @@ def _ensure_dataset(cfg: Config) -> None:
         _log(f"dataset already restored from {source}")
         return
 
+    keep_images: Optional[Path] = None
     if cfg.dataset_dir.exists():
+        if (cfg.dataset_dir / "images").exists():
+            # The notebook skips images at restore but eval/metrics need them;
+            # keep an existing prepared images/ tree across a re-extract.
+            keep_images = cfg.run_root / ".sciart_images_keep"
+            shutil.rmtree(keep_images, ignore_errors=True)
+            shutil.move(str(cfg.dataset_dir / "images"), str(keep_images))
         _log(f"removing stale dataset {cfg.dataset_dir}")
         shutil.rmtree(cfg.dataset_dir, ignore_errors=True)
     cfg.dataset_dir.mkdir(parents=True, exist_ok=True)
@@ -775,6 +782,12 @@ def _ensure_dataset(cfg: Config) -> None:
             cfg.dataset_dir = found[0]
         else:
             raise FileNotFoundError("restored dataset has no sparse/0")
+
+    if keep_images is not None and keep_images.exists():
+        if not (cfg.dataset_dir / "images").exists():
+            shutil.move(str(keep_images), str(cfg.dataset_dir / "images"))
+        else:
+            shutil.rmtree(keep_images, ignore_errors=True)
 
     n_labels = len(list((cfg.dataset_dir / "semantic_composite").glob("*.npy")))
     pre = _dataset_preflight(cfg)
