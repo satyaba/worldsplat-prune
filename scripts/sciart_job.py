@@ -1441,7 +1441,7 @@ def setup(cfg: Config, state: Optional[State] = None) -> Tuple[State, dict]:
 # runner / heartbeat / logs                                                     #
 # --------------------------------------------------------------------------- #
 class Heartbeat(threading.Thread):
-    def __init__(self, cfg: Config, interval: int = 30):
+    def __init__(self, cfg: Config, interval: int = 5):
         super().__init__(daemon=True)
         self.cfg = cfg
         self.interval = interval
@@ -1870,26 +1870,28 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
         # Reload after taking the lock: another runner may have finished while
         # this process was starting.
         state = State(cfg)
-        # Setup is idempotent: extension imports, model/dataset checks and the
-        # provenance refresh are all cheap after the first call.  It must run on
-        # a fresh VM even when the state file already exists on Drive.
-        state, _ = setup(cfg, state)
-        _write_status(cfg, state)
-
-        units = select_units(cfg, build_units(cfg))
-        if not units:
-            _log("no units selected")
-            return 0
-        _log(f"selected {len(units)} units for phase {cfg.phase}")
-        for u in units:
-            if not state.unit(u.uid):
-                state.update(u.uid, state="pending")
-            _log(f"  {u.uid}")
-        state.save()
-        _write_status(cfg, state)
-
+        # Start the heartbeat before setup: a silent model copy / extension
+        # build must not let the Colab CLI's 10 s read timeout drop the client.
         heartbeat.start()
         try:
+            heartbeat.set_unit("setup")
+            _log("starting setup")
+            state, _ = setup(cfg, state)
+            _write_status(cfg, state)
+
+            units = select_units(cfg, build_units(cfg))
+            if not units:
+                _log("no units selected")
+                return 0
+            _log(f"selected {len(units)} units for phase {cfg.phase}")
+            for u in units:
+                if not state.unit(u.uid):
+                    state.update(u.uid, state="pending")
+                _log(f"  {u.uid}")
+            state.save()
+            _write_status(cfg, state)
+
+            heartbeat.set_unit(None)
             for u in units:
                 if _is_done(cfg, state, u):
                     _log(f"skip {u.uid} (done)")
@@ -1982,27 +1984,29 @@ def cmd_eval(cfg: Config, args: argparse.Namespace) -> int:
     ok = True
     with RunnerLock(cfg):
         state = State(cfg)
-        state, _ = setup(cfg, state)
-        _write_status(cfg, state)
-        units = [u for u in build_units(cfg) if u.kind == "eval"]
-        if getattr(args, "eval_all", False):
-            pass
-        elif getattr(args, "only", None):
-            patterns = [p for p in args.only if p]
-            units = [u for u in units
-                     if any(p in u.uid or p in u.key for p in patterns)]
-        elif cfg.phase not in ("full", "selection", "recovery"):
-            selected = {u.uid for u in select_units(cfg, build_units(cfg))}
-            units = [u for u in units if u.uid in selected]
-        if cfg.force_eval:
-            for u in units:
-                if u.out_drive and u.out_drive.exists():
-                    u.out_drive.unlink()
-                state.update(u.uid, state="pending")
-            state.save()
-
         heartbeat.start()
         try:
+            heartbeat.set_unit("setup")
+            state, _ = setup(cfg, state)
+            _write_status(cfg, state)
+            units = [u for u in build_units(cfg) if u.kind == "eval"]
+            if getattr(args, "eval_all", False):
+                pass
+            elif getattr(args, "only", None):
+                patterns = [p for p in args.only if p]
+                units = [u for u in units
+                         if any(p in u.uid or p in u.key for p in patterns)]
+            elif cfg.phase not in ("full", "selection", "recovery"):
+                selected = {u.uid for u in select_units(cfg, build_units(cfg))}
+                units = [u for u in units if u.uid in selected]
+            if cfg.force_eval:
+                for u in units:
+                    if u.out_drive and u.out_drive.exists():
+                        u.out_drive.unlink()
+                    state.update(u.uid, state="pending")
+                state.save()
+
+            heartbeat.set_unit(None)
             for u in units:
                 if _is_done(cfg, state, u):
                     _log(f"skip {u.uid} (done)")
