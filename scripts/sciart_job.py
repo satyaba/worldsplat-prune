@@ -1292,8 +1292,17 @@ def _disk_free_gb(path: Path) -> float:
 
 
 def _find_ply(model_dir: Path) -> Optional[Path]:
-    plys = sorted(model_dir.glob("point_cloud/iteration_*/point_cloud.ply"))
-    return plys[-1] if plys else None
+    plys = list(model_dir.glob("point_cloud/iteration_*/point_cloud.ply"))
+    if not plys:
+        return None
+
+    def _iteration(p: Path) -> int:
+        try:
+            return int(p.parent.name.rsplit("_", 1)[-1])
+        except ValueError:
+            return -1
+
+    return max(plys, key=_iteration)
 
 
 def _model_identity(cfg: Config) -> dict:
@@ -1888,6 +1897,10 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
                     ok = False
                     continue
                 if not _run_one(cfg, state, u, heartbeat):
+                    if int(state.unit(u.uid).get("attempts", 0)) < 2:
+                        _log(f"retrying {u.uid} once")
+                        if _run_one(cfg, state, u, heartbeat):
+                            continue
                     ok = False
                     if not cfg.keep_going:
                         break
@@ -1966,6 +1979,10 @@ def cmd_eval(cfg: Config, args: argparse.Namespace) -> int:
                     ok = False
                     continue
                 if not _run_one(cfg, state, u, heartbeat):
+                    if int(state.unit(u.uid).get("attempts", 0)) < 2:
+                        _log(f"retrying {u.uid} once")
+                        if _run_one(cfg, state, u, heartbeat):
+                            continue
                     ok = False
                     if not cfg.keep_going:
                         break
