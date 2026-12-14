@@ -1408,12 +1408,16 @@ def setup(cfg: Config, state: Optional[State] = None) -> Tuple[State, dict]:
         raise RuntimeError("no CUDA GPU available in this runtime")
     _log(f"setup: GPU {gpu.get('gpu')} ({gpu.get('gpu_total_gib')} GiB)")
 
+    data_fp = _data_identity(cfg)
+    if int((data_fp.get("labels") or {}).get("n", 0)) <= 0:
+        raise RuntimeError(
+            f"no semantic labels found under {cfg.dataset_dir}/semantic_composite")
     meta = {
         "tag": cfg.tag,
         "git_sha": _git_sha(),
         "gpu": gpu,
         "model": _model_identity(cfg),
-        "data": _data_identity(cfg),
+        "data": data_fp,
         "eval_protocol": cfg.eval_protocol,
         "dataset_dir": str(cfg.dataset_dir),
         "model_dir": str(cfg.model_dir),
