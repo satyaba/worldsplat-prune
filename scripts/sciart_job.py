@@ -1851,27 +1851,29 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
             print(f"{u.uid}: {' '.join(_cmd_for_unit(cfg, u))}")
         return 0
 
-    # Setup is idempotent: extension imports, model/dataset checks and the
-    # provenance refresh are all cheap after the first call.  It must run on a
-    # fresh VM even when the state file already exists on Drive.
-    state, _ = setup(cfg, state)
-    _write_status(cfg, state)
-
-    units = select_units(cfg, build_units(cfg))
-    if not units:
-        _log("no units selected")
-        return 0
-    _log(f"selected {len(units)} units for phase {cfg.phase}")
-    for u in units:
-        if not state.unit(u.uid):
-            state.update(u.uid, state="pending")
-        _log(f"  {u.uid}")
-    state.save()
-    _write_status(cfg, state)
-
     heartbeat = Heartbeat(cfg)
     ok = True
+    # Lock before setup: a second runner must not rebuild extensions or reset
+    # the Drive ledger while the first one is working.
     with RunnerLock(cfg):
+        # Setup is idempotent: extension imports, model/dataset checks and the
+        # provenance refresh are all cheap after the first call.  It must run on
+        # a fresh VM even when the state file already exists on Drive.
+        state, _ = setup(cfg, state)
+        _write_status(cfg, state)
+
+        units = select_units(cfg, build_units(cfg))
+        if not units:
+            _log("no units selected")
+            return 0
+        _log(f"selected {len(units)} units for phase {cfg.phase}")
+        for u in units:
+            if not state.unit(u.uid):
+                state.update(u.uid, state="pending")
+            _log(f"  {u.uid}")
+        state.save()
+        _write_status(cfg, state)
+
         heartbeat.start()
         try:
             for u in units:
@@ -1928,6 +1930,7 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
             state.save()
             _write_status(cfg, state)
             write_manifest(cfg, state)
+
     if any(u.kind == "eval" and state.unit(u.uid).get("state") == "done"
            for u in units):
         cmd_aggregate(cfg, args)
@@ -1959,28 +1962,28 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
 
 def cmd_eval(cfg: Config, args: argparse.Namespace) -> int:
     state = State(cfg)
-    state, _ = setup(cfg, state)
-    _write_status(cfg, state)
-    units = [u for u in build_units(cfg) if u.kind == "eval"]
-    if getattr(args, "eval_all", False):
-        pass
-    elif getattr(args, "only", None):
-        patterns = [p for p in args.only if p]
-        units = [u for u in units
-                 if any(p in u.uid or p in u.key for p in patterns)]
-    elif cfg.phase not in ("full", "selection", "recovery"):
-        selected = {u.uid for u in select_units(cfg, build_units(cfg))}
-        units = [u for u in units if u.uid in selected]
-    if cfg.force_eval:
-        for u in units:
-            if u.out_drive and u.out_drive.exists():
-                u.out_drive.unlink()
-            state.update(u.uid, state="pending")
-        state.save()
-
     heartbeat = Heartbeat(cfg)
     ok = True
     with RunnerLock(cfg):
+        state, _ = setup(cfg, state)
+        _write_status(cfg, state)
+        units = [u for u in build_units(cfg) if u.kind == "eval"]
+        if getattr(args, "eval_all", False):
+            pass
+        elif getattr(args, "only", None):
+            patterns = [p for p in args.only if p]
+            units = [u for u in units
+                     if any(p in u.uid or p in u.key for p in patterns)]
+        elif cfg.phase not in ("full", "selection", "recovery"):
+            selected = {u.uid for u in select_units(cfg, build_units(cfg))}
+            units = [u for u in units if u.uid in selected]
+        if cfg.force_eval:
+            for u in units:
+                if u.out_drive and u.out_drive.exists():
+                    u.out_drive.unlink()
+                state.update(u.uid, state="pending")
+            state.save()
+
         heartbeat.start()
         try:
             for u in units:
