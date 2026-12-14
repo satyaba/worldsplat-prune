@@ -1876,16 +1876,23 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
                     _log(f"blocked {u.uid}")
                     ok = False
                     continue
-                # Compute finished but the Drive copy did not: retry only the
-                # sync instead of re-running a possibly expensive unit.
-                if (u.kind != "eval" and _local_ok(cfg, u)
-                        and not _drive_ok(cfg, u)
-                        and state.unit(u.uid).get("fingerprint")
-                        == _unit_fingerprint(cfg, state, u)):
+                # Compute finished but the state update did not, or the
+                # Drive copy did not: recover without re-running the unit.
+                fp_ok = (state.unit(u.uid).get("fingerprint")
+                         == _unit_fingerprint(cfg, state, u))
+                if u.kind != "eval" and fp_ok and _local_ok(cfg, u):
+                    if _drive_ok(cfg, u):
+                        _log(f"adopt completed artifacts {u.uid}")
+                        state.update(u.uid, state="done", error=None,
+                                     finished=now_iso())
+                        state.save()
+                        _write_status(cfg, state)
+                        continue
                     _log(f"sync pending {u.uid}")
                     _sync_unit(cfg, state, u)
                     if _drive_ok(cfg, u):
-                        state.update(u.uid, state="done", error=None)
+                        state.update(u.uid, state="done", error=None,
+                                     finished=now_iso())
                         state.save()
                         _write_status(cfg, state)
                         continue
