@@ -1940,23 +1940,24 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
     state = State(cfg)
     _ensure_drive(cfg)
-    for u in build_units(cfg):
-        if u.kind == "eval":
-            continue
-        if _local_ok(cfg, u) and not _drive_ok(cfg, u):
-            _log(f"sync {u.uid}")
-            _sync_unit(cfg, state, u)
-        if (state.data.get("run_meta") and _local_ok(cfg, u)
-                and _drive_ok(cfg, u)
-                and state.unit(u.uid).get("fingerprint")
-                == _unit_fingerprint(cfg, state, u)):
-            if state.unit(u.uid).get("state") != "done":
-                state.update(u.uid, state="done", error=None,
-                             finished=now_iso())
-        _copy_log(cfg, u)
-    state.save()
-    write_manifest(cfg, state)
-    _write_status(cfg, state)
+    with RunnerLock(cfg):
+        for u in build_units(cfg):
+            if u.kind == "eval":
+                continue
+            if _local_ok(cfg, u) and not _drive_ok(cfg, u):
+                _log(f"sync {u.uid}")
+                _sync_unit(cfg, state, u)
+            if (state.data.get("run_meta") and _local_ok(cfg, u)
+                    and _drive_ok(cfg, u)
+                    and state.unit(u.uid).get("fingerprint")
+                    == _unit_fingerprint(cfg, state, u)):
+                if state.unit(u.uid).get("state") != "done":
+                    state.update(u.uid, state="done", error=None,
+                                 finished=now_iso())
+            _copy_log(cfg, u)
+        state.save()
+        write_manifest(cfg, state)
+        _write_status(cfg, state)
     return 0
 
 
