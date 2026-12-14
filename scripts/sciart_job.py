@@ -1131,7 +1131,7 @@ def _first_existing(paths: Iterable[Path]) -> Optional[Path]:
 
 def _ensure_model(cfg: Config) -> None:
     if ((cfg.model_dir / "cameras.json").exists()
-            and (cfg.model_dir / "point_cloud").exists()):
+            and _find_ply(cfg.model_dir) is not None):
         return
     zip_path = _first_existing(_zip_candidates(cfg))
     if zip_path is None:
@@ -1296,7 +1296,8 @@ def _disk_free_gb(path: Path) -> float:
 
 
 def _find_ply(model_dir: Path) -> Optional[Path]:
-    plys = list(model_dir.glob("point_cloud/iteration_*/point_cloud.ply"))
+    plys = [p for p in model_dir.glob("point_cloud/iteration_*/point_cloud.ply")
+            if p.is_file() and p.stat().st_size > 1024]
     if not plys:
         return None
 
