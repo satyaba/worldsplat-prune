@@ -1393,6 +1393,8 @@ def setup(cfg: Config, state: Optional[State] = None) -> Tuple[State, dict]:
         _sh(["git", "-C", str(REPO_ROOT), "reset", "--hard",
              f"origin/{cfg.branch}"], env=cfg.env())
 
+    sha = _git_sha()
+    _log(f"setup: git {sha or '?'} (branch env {cfg.branch})")
     _log("setup: CUDA extensions")
     _ensure_extensions(cfg)
     _log("setup: model")

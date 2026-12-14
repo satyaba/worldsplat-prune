@@ -66,6 +66,16 @@ def main() -> None:
 
     os.chdir(REPO_DIR)
     sys.path.insert(0, str(REPO_DIR))
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(REPO_DIR), "log", "-1", "--oneline"],
+            text=True).strip()
+        branch = subprocess.check_output(
+            ["git", "-C", str(REPO_DIR), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True).strip()
+        _log(f"VM repo: {branch} | {head}")
+    except Exception as exc:
+        _log(f"warning: could not read VM git HEAD: {exc}")
 
     job = REPO_DIR / "scripts" / "sciart_job.py"
     if not job.exists():
