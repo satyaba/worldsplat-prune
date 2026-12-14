@@ -29,6 +29,11 @@ export HOME_DIR=/content/drive/MyDrive/Magister/Thesis/Script
 export DATASET_DIR=$HOME_DIR/Dataset/office_0/Sequence_1
 ```
 
+> **Long SciArt runs:** use the resumable supervisor instead of a notebook loop:
+> `python scripts/sciart_job.py supervise --phase tier0`.
+> See [`docs/sciart_headless_runbook.md`](../docs/sciart_headless_runbook.md)
+> for the Colab CLI workflow and VM-loss recovery.
+
 ### The experiment manifest
 
 `experiments/runs.py` declares the runs; one command executes them:

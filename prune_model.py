@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from argparse import ArgumentParser
 
 import numpy as np
@@ -42,6 +43,7 @@ from utils.general_utils import safe_state
 from worldsplat_prune import export_lod
 from worldsplat_prune import prune as prune_mod
 from worldsplat_prune import semantic_utils as su
+from worldsplat_prune import vote_cache as vc
 from worldsplat_prune.datasets import get_adapter
 from worldsplat_prune.semantic_store import SemanticStore
 from worldsplat_prune.vote import vote_classes_over_views
@@ -144,14 +146,8 @@ def _load_scene_no_images(dataset, iteration):
     return gaussians, scene
 
 
-def load_and_vote(dataset, iteration, pipe, a):
-    """Load the frozen model and compute the vote bundle.
-
-    Shared by the single-budget driver :func:`run` and the LOD-family exporter
-    (:mod:`worldsplat_prune.export_lod`), so both plan from the *same* bundle —
-    the operator is called identically and metrics stay comparable.
-    Returns ``(gaussians, scene, bundle)``.
-    """
+def load_model_and_scene(dataset, iteration, a):
+    """Load the frozen model + cameras without running the vote pass."""
     dataset.depths = ""
     _fill_model_defaults(dataset)
 
@@ -163,7 +159,90 @@ def load_and_vote(dataset, iteration, pipe, a):
     cams = scene.getTrainCameras()
     print(f"[prune] {gaussians.get_xyz.shape[0]} gaussians | "
           f"{len(cams)} train cameras | extent {scene.cameras_extent:.3f}")
+    return gaussians, scene
 
+
+def _model_ply_path(dataset, scene) -> str:
+    return os.path.join(dataset.model_path, "point_cloud",
+                        f"iteration_{int(scene.loaded_iter)}", "point_cloud.ply")
+
+
+def _git_sha() -> str | None:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", os.path.dirname(os.path.abspath(__file__)),
+             "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        return None
+
+
+def _runtime_meta() -> dict:
+    """GPU / torch / git provenance stored in every prune report."""
+    out = {"git_sha": _git_sha()}
+    try:
+        out["torch"] = torch.__version__
+        out["cuda"] = torch.version.cuda
+        if torch.cuda.is_available():
+            out["gpu"] = torch.cuda.get_device_name(0)
+            free, total = torch.cuda.mem_get_info()
+            out["gpu_total_gib"] = round(total / 2 ** 30, 2)
+    except Exception:
+        pass
+    return out
+
+
+def _vote_params(a) -> dict:
+    """The vote-pass arguments that determine the cached bundle."""
+    return {
+        "visibility": getattr(a, "visibility", "render"),
+        "vote": getattr(a, "vote", "majority"),
+        "dt_norm": float(getattr(a, "dt_norm", 100.0)),
+        "min_views": int(getattr(a, "min_views", 3)),
+        "occlusion": not bool(getattr(a, "no_occlusion", False)),
+        "depth_tol": float(getattr(a, "depth_tol", 0.02)),
+        "mask_margin": float(getattr(a, "mask_margin", 0.0)),
+        "edge_tol": float(getattr(a, "edge_tol", su.DEFAULT_EDGE_TOL)),
+        "edge_abs_tol": float(getattr(a, "edge_abs_tol", su.DEFAULT_EDGE_ABS_TOL)),
+        "edge_occlusion_only": bool(getattr(a, "edge_occlusion_only", False)),
+        "depth_dir": str(getattr(a, "depth_dir", "") or ""),
+        "camera_order": "sorted",
+        "label_adapter": str(getattr(a, "label_adapter", "composite") or "composite"),
+        "label_dir": str(getattr(a, "label_dir", "") or ""),
+        "no_images": bool(getattr(a, "no_images", False)),
+    }
+
+
+def _vote_fingerprint(dataset, a, gaussians, scene) -> dict:
+    """Identity of everything that contributes to a vote bundle."""
+    label_dir = (getattr(a, "label_dir", None)
+                 or os.path.join(dataset.source_path, "semantic_composite"))
+    sparse_dir = os.path.join(dataset.source_path, "sparse", "0")
+    cams = scene.getTrainCameras()
+    depth_dir = getattr(a, "depth_dir", None)
+
+    model = vc.file_identity(_model_ply_path(dataset, scene),
+                             hash_contents=True, cache_hash=True)
+    model = {k: model[k] for k in ("path", "size", "sha256")
+             if k in model}
+    model["n_gaussians"] = int(gaussians.get_xyz.shape[0])
+    data = {
+        "source_path": os.path.abspath(dataset.source_path),
+        "sparse": vc.dir_identity(sparse_dir),
+        "labels": vc.dir_identity(label_dir, suffixes=vc._LABEL_SUFFIXES),
+    }
+    if depth_dir:
+        data["depth_dir"] = vc.dir_identity(depth_dir)
+    cameras = {
+        "n": len(cams),
+        "names_digest": vc.digest_strings(c.image_name for c in cams),
+    }
+    return vc.build_fingerprint(model=model, dataset=data, cameras=cameras,
+                                vote=_vote_params(a), git_sha=_git_sha())
+
+
+def compute_vote_bundle(gaussians, scene, dataset, pipe, a):
+    """Run the expensive per-view semantic vote once."""
+    cams = scene.getTrainCameras()
     adapter = get_adapter(a.label_adapter, dataset.source_path,
                           {"label_dir": a.label_dir or None})
     store = SemanticStore(adapter, device="cuda")
@@ -180,6 +259,53 @@ def load_and_vote(dataset, iteration, pipe, a):
         depth_dir=getattr(a, "depth_dir", None),
         camera_order="sorted", empty_cache_every=100, pipe=pipe)
     print("[prune] " + bundle.summary())
+    return bundle
+
+
+def load_or_compute_bundle(gaussians, scene, dataset, pipe, a):
+    """Load a matching cached vote bundle, or compute and persist a new one."""
+    cache_dir = getattr(a, "vote_bundle_cache", None)
+    if not cache_dir:
+        return compute_vote_bundle(gaussians, scene, dataset, pipe, a)
+
+    fp = _vote_fingerprint(dataset, a, gaussians, scene)
+    if vc.is_valid(cache_dir, fp):
+        arrays = vc.load_arrays(cache_dir)
+        n = int(gaussians.get_xyz.shape[0])
+        if int(arrays["seg"].shape[0]) != n:
+            raise RuntimeError(
+                f"vote cache {cache_dir} has {arrays['seg'].shape[0]} rows but "
+                f"the model has {n} Gaussians; refusing to reuse it")
+        meta = vc.load_meta(cache_dir)
+        bundle = vc.arrays_to_bundle(arrays, meta,
+                                     device=gaussians.get_xyz.device)
+        bundle.meta = dict(meta)
+        bundle.meta["cache"] = {"dir": str(cache_dir), "key": fp["key"],
+                                "hit": True}
+        print(f"[prune] vote cache hit: {cache_dir} (key {fp['key'][:12]})")
+        print("[prune] " + bundle.summary())
+        return bundle
+
+    print(f"[prune] vote cache miss: {cache_dir} (key {fp['key'][:12]})")
+    bundle = compute_vote_bundle(gaussians, scene, dataset, pipe, a)
+    vc.save_arrays(cache_dir, vc.bundle_arrays(bundle), bundle.meta, fp)
+    bundle.meta = dict(bundle.meta)
+    bundle.meta["cache"] = {"dir": str(cache_dir), "key": fp["key"],
+                            "hit": False}
+    print(f"[prune] vote cache written: {cache_dir}")
+    return bundle
+
+
+def load_and_vote(dataset, iteration, pipe, a):
+    """Load the frozen model and compute (or reuse) the vote bundle.
+
+    Shared by the single-budget driver :func:`run` and the LOD-family exporter
+    (:mod:`worldsplat_prune.export_lod`), so both plan from the *same* bundle —
+    the operator is called identically and metrics stay comparable.
+    Returns ``(gaussians, scene, bundle)``.
+    """
+    gaussians, scene = load_model_and_scene(dataset, iteration, a)
+    bundle = load_or_compute_bundle(gaussians, scene, dataset, pipe, a)
     return gaussians, scene, bundle
 
 
@@ -219,6 +345,9 @@ def run(dataset, iteration, pipe, a, out_dir=None) -> dict:
                       ("visibility", "vote", "occlusion", "min_views",
                        "edge_term", "n_edge_views", "edge_source",
                        "n_visible", "n_labeled", "mean_purity")}
+    if bundle.meta.get("cache"):
+        report["vote_cache"] = bundle.meta["cache"]
+    report["runtime"] = _runtime_meta()
     print(f"[prune] plan: {report}")
 
     if not a.dry_run:
@@ -239,16 +368,22 @@ def run(dataset, iteration, pipe, a, out_dir=None) -> dict:
                     keep_idx.detach().cpu().numpy())
             np.save(os.path.join(out_dir, "keep_mask.npy"),
                     plan.keep.detach().cpu().numpy())
-            payload = {
-                "seg": bundle.seg.detach().cpu().numpy(),
-                "purity": bundle.purity.detach().cpu().numpy(),
-                "boundary_dist": bundle.boundary_dist.detach().cpu().numpy(),
-                "n_views": bundle.n_views.detach().cpu().numpy(),
-            }
-            if getattr(bundle, "front_frac", None) is not None:
-                payload["front_frac"] = bundle.front_frac.detach().cpu().numpy()
-            np.savez_compressed(os.path.join(out_dir, "vote_bundle.npz"),
-                                **payload)
+            if getattr(a, "save_vote_bundle", True):
+                payload = {
+                    "seg": bundle.seg.detach().cpu().numpy(),
+                    "purity": bundle.purity.detach().cpu().numpy(),
+                    "boundary_dist": bundle.boundary_dist.detach().cpu().numpy(),
+                    "n_views": bundle.n_views.detach().cpu().numpy(),
+                }
+                if getattr(bundle, "front_frac", None) is not None:
+                    payload["front_frac"] = bundle.front_frac.detach().cpu().numpy()
+                np.savez_compressed(os.path.join(out_dir, "vote_bundle.npz"),
+                                    **payload)
+            elif bundle.meta.get("cache"):
+                # Recovery needs the per-Gaussian vote; point it at the shared
+                # cache instead of duplicating a potentially large npz per arm.
+                vc.atomic_write_json(os.path.join(out_dir, "vote_bundle_ref.json"),
+                                     bundle.meta["cache"])
         with open(os.path.join(out_dir, "prune_report.json"), "w") as f:
             json.dump(report, f, indent=2)
         print(f"[prune] wrote {out_dir} "
@@ -358,6 +493,15 @@ if __name__ == "__main__":
                              "(default 0.25,0.5,0.75)")
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--json_out", default=None, type=str)
+    parser.add_argument("--vote_bundle_cache", default=None, type=str,
+                        help="directory for a persistent vote bundle; reuse it "
+                             "across selection arms that share vote settings")
+    parser.add_argument("--vote_only", action="store_true",
+                        help="compute/load the vote bundle and exit (requires "
+                             "--vote_bundle_cache); writes no pruned PLY")
+    parser.add_argument("--no_save_vote_bundle", action="store_true",
+                        help="do not write vote_bundle.npz per arm; write a "
+                             "vote_bundle_ref.json pointing at --vote_bundle_cache")
     parser.add_argument("--quiet", action="store_true")
     args = get_combined_args(parser)
 
@@ -390,11 +534,21 @@ if __name__ == "__main__":
     _d("voxel_mult", 2.0)
     _d("strata_mult", 4.0)
     args.save_indices = not args.no_save_indices
+    args.save_vote_bundle = not args.no_save_vote_bundle
     args.label_adapter = args.label_adapter or "composite"
     args.keep_frac_class = prune_mod.parse_band_class(args.keep_frac_class) or None
 
     safe_state(args.quiet)
-    if args.export_family:
+    if args.vote_only:
+        if not args.vote_bundle_cache:
+            parser.error("--vote_only requires --vote_bundle_cache DIR")
+        dataset = model.extract(args)
+        gaussians, scene = load_model_and_scene(dataset, args.iteration, args)
+        bundle = load_or_compute_bundle(gaussians, scene, dataset,
+                                        pipeline.extract(args), args)
+        print(f"[prune] vote-only finished: {len(bundle.seg)} gaussians -> "
+              f"{args.vote_bundle_cache}")
+    elif args.export_family:
         budgets = tuple(float(x) for x in
                         (args.budgets or "0.25,0.5,0.75").split(",") if x.strip())
         out_dir = args.out_dir or os.path.join(args.model_path, "lod_family")

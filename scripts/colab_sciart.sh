@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Local helper for the headless SciArt job (official Colab CLI).
+#
+#   ./scripts/colab_sciart.sh start L4
+#   ./scripts/colab_sciart.sh a100          # retry A100, fall back to L4
+#   ./scripts/colab_sciart.sh status
+#   ./scripts/colab_sciart.sh resume L4
+#   ./scripts/colab_sciart.sh stop
+#
+# The job itself lives on the VM; this script only allocates a session, mounts
+# Drive and launches scripts/sciart_bootstrap.py.  Killing this script or losing
+# the local connection does not stop the remote kernel.
+set -euo pipefail
+
+SESSION="${SCIART_SESSION:-sciart}"
+DRIVE_HOME="${SCIART_DRIVE_HOME:-/content/drive/MyDrive/Magister/Thesis/Script}"
+JOB_DIR="${DRIVE_HOME%/}/sciart/job"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BOOTSTRAP="${REPO_ROOT}/scripts/sciart_bootstrap.py"
+PHASE="${SCIART_PHASE:-tier0}"
+STATUS_LOCAL="${TMPDIR:-/tmp}/sciart_status.md"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+need_colab() {
+  command -v colab >/dev/null 2>&1 || \
+    die "colab CLI not found. Install with: uv tool install google-colab-cli"
+}
+
+session_exists() {
+  colab sessions 2>/dev/null | grep -q "${SESSION}"
+}
+
+ensure_session() {
+  local gpu="$1"
+  if session_exists; then
+    echo "using existing session: ${SESSION}"
+  else
+    echo "allocating ${SESSION} (${gpu}) ..."
+    colab new -s "${SESSION}" --gpu "${gpu}"
+  fi
+  colab drivemount -s "${SESSION}"
+}
+
+launch() {
+  local extra=()
+  if [[ -n "${PHASE}" ]]; then
+    extra+=(--env "SCIART_PHASE=${PHASE}")
+  fi
+  if [[ "${SCIART_FORCE:-0}" == "1" ]]; then
+    extra+=(--env "SCIART_FORCE=1")
+  fi
+  if [[ -n "${SCIART_BRANCH:-}" ]]; then
+    extra+=(--env "SCIART_BRANCH=${SCIART_BRANCH}")
+  fi
+  echo "launching ${BOOTSTRAP} on ${SESSION} (phase=${PHASE}) ..."
+  colab exec -s "${SESSION}" --timeout 0 "${extra[@]}" -f "${BOOTSTRAP}"
+}
+
+cmd_start() {
+  need_colab
+  ensure_session "${1:-${SCIART_GPU:-L4}}"
+  launch
+}
+
+cmd_a100() {
+  need_colab
+  local gpu="A100"
+  if session_exists; then
+    echo "using existing session: ${SESSION}"
+    colab drivemount -s "${SESSION}"
+    launch
+    return
+  fi
+  local i
+  for i in 1 2 3 4; do
+    echo "attempt ${i}: allocating ${SESSION} (${gpu}) ..."
+    if colab new -s "${SESSION}" --gpu "${gpu}"; then
+      colab drivemount -s "${SESSION}"
+      launch
+      return
+    fi
+    echo "A100 unavailable; sleeping $((i * 45))s"
+    sleep $((i * 45))
+  done
+  echo "A100 still unavailable; falling back to L4"
+  cmd_start L4
+}
+
+cmd_resume() {
+  need_colab
+  # The previous VM may still be alive. Stop it first so two runners cannot
+  # write the same state; the ledger on Drive makes this safe.
+  if session_exists; then
+    echo "stopping old session ${SESSION} ..."
+    colab stop -s "${SESSION}" || true
+  fi
+  SCIART_FORCE=1 cmd_start "${1:-${SCIART_GPU:-L4}}"
+}
+
+cmd_status() {
+  need_colab
+  if ! session_exists; then
+    echo "no active session ${SESSION}; showing last downloaded status if any"
+  fi
+  if colab download -s "${SESSION}" "${JOB_DIR}/status.md" "${STATUS_LOCAL}" 2>/dev/null; then
+    cat "${STATUS_LOCAL}"
+  else
+    echo "could not download ${JOB_DIR}/status.md"
+    echo "try: colab sessions; colab status -s ${SESSION}"
+    exit 1
+  fi
+}
+
+cmd_tail() {
+  need_colab
+  local unit="${1:-}"
+  [[ -n "${unit}" ]] || die "usage: $0 tail <unit>"
+  local remote="${JOB_DIR}/logs/${unit}.log"
+  local local_log="${TMPDIR:-/tmp}/sciart_${unit}.log"
+  colab download -s "${SESSION}" "${remote}" "${local_log}"
+  tail -n 80 "${local_log}"
+}
+
+cmd_stop() {
+  need_colab
+  colab stop -s "${SESSION}"
+}
+
+cmd_sessions() { need_colab; colab sessions; }
+cmd_url() { need_colab; colab url -s "${SESSION}" --open; }
+
+usage() {
+  cat <<EOF
+usage: $0 <command> [args]
+
+commands:
+  start [L4|A100]   allocate (or reuse) a session, mount Drive, launch job
+  a100              retry A100 allocation, fall back to L4
+  resume [L4|A100]  stop the old session, then start with --force
+  status            download and print the Drive status dashboard
+  tail <unit>       download and tail one unit log (e.g. select:semantic)
+  sessions          list active Colab sessions
+  url               open the session in a browser
+  stop              stop the named session
+
+environment:
+  SCIART_SESSION     default: sciart
+  SCIART_DRIVE_HOME  default: /content/drive/MyDrive/Magister/Thesis/Script
+  SCIART_PHASE       default: tier0 (smoke|tier0|tier1|full|selection|recovery)
+  SCIART_BRANCH      default: simplify/paper-method
+  SCIART_GPU         default: L4
+EOF
+}
+
+case "${1:-}" in
+  start)    shift; cmd_start "${1:-}" ;;
+  a100)     cmd_a100 ;;
+  resume)   shift; cmd_resume "${1:-}" ;;
+  status)   cmd_status ;;
+  tail)     shift; cmd_tail "${1:-}" ;;
+  sessions) cmd_sessions ;;
+  url)      cmd_url ;;
+  stop)     cmd_stop ;;
+  *)        usage; exit 2 ;;
+esac
