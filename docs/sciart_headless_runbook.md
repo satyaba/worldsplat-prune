@@ -223,6 +223,9 @@ needed.
 
 ## Safety rules
 
+- Prefer a fresh Colab session.  Reusing a VM where a different codebase
+  swapped `diff_gaussian_rasterization` (e.g. a vanilla-3DGS baseline) can leave
+  the wrong rasterizer installed even though it still imports.
 - Run one supervisor per Drive job.  A local `flock` plus a Drive heartbeat
   prevents two live runners.
 - `--force` is for the case where you know the old VM is gone.  `resume` stops
