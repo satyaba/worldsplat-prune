@@ -233,7 +233,7 @@ def test_render_visibility_counts_offframe_as_void():
 
 
 def test_render_fn_runs_without_grad():
-    g, cams, store = _setup(views=("A",))
+    g, cams, store = _setup()
 
     def render_fn(_cam):
         assert not torch.is_grad_enabled()
@@ -539,3 +539,21 @@ def test_make_render_fn_uses_constant_override_color(monkeypatch):
     assert calls["override_color"].shape == (3, 3)
     assert radii.shape == (3,)
     assert depth.shape == (2, 2)
+
+
+def test_majority_collapses_instance_composites_to_class():
+    maps = {}
+    for name, val in (("A", 10002), ("B", 10001), ("C", 20001)):
+        m = np.zeros((4, 4), dtype=np.int32)
+        m[2, 2] = val
+        maps[name] = m
+    adapter = _MapAdapter(maps)
+    store = SemanticStore(adapter, device="cpu")
+    cams = [_Cam(v, 4, 4) for v in ("A", "B", "C")]
+    g = _Gaussians(_XYZ)
+    b = V.vote_classes_over_views(
+        g, cams, store, visibility="project", vote="majority",
+        min_views=1, label_stride=10000)
+    # class 1 receives two votes (instances 2 and 1) -> canonical class-only id
+    assert b.seg[0].item() == 10001
+    assert b.n_views[0].item() == 3

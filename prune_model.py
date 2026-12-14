@@ -212,6 +212,16 @@ def _vote_params(a) -> dict:
     }
 
 
+def _adapter_stride(dataset, a) -> int:
+    """Composite stride of the active label adapter (0 = raw ids)."""
+    try:
+        adapter = get_adapter(a.label_adapter, dataset.source_path,
+                              {"label_dir": a.label_dir or None})
+        return int(getattr(adapter, "stride", 0) or 0)
+    except Exception:
+        return 0
+
+
 def _vote_fingerprint(dataset, a, gaussians, scene) -> dict:
     """Identity of everything that contributes to a vote bundle."""
     label_dir = (getattr(a, "label_dir", None)
@@ -236,8 +246,10 @@ def _vote_fingerprint(dataset, a, gaussians, scene) -> dict:
         "n": len(cams),
         "names_digest": vc.digest_strings(c.image_name for c in cams),
     }
+    vote = _vote_params(a)
+    vote["label_stride"] = _adapter_stride(dataset, a)
     return vc.build_fingerprint(model=model, dataset=data, cameras=cameras,
-                                vote=_vote_params(a), git_sha=_git_sha())
+                                vote=vote, git_sha=_git_sha())
 
 
 def compute_vote_bundle(gaussians, scene, dataset, pipe, a):
@@ -247,6 +259,7 @@ def compute_vote_bundle(gaussians, scene, dataset, pipe, a):
                           {"label_dir": a.label_dir or None})
     store = SemanticStore(adapter, device="cuda")
     print(f"[prune] label adapter: {adapter.meta()}")
+    stride = int(getattr(adapter, "stride", 0) or 0)
 
     bundle = vote_classes_over_views(
         gaussians, cams, store,
@@ -257,7 +270,8 @@ def compute_vote_bundle(gaussians, scene, dataset, pipe, a):
         edge_abs_tol=getattr(a, "edge_abs_tol", su.DEFAULT_EDGE_ABS_TOL),
         edge_occlusion_only=getattr(a, "edge_occlusion_only", False),
         depth_dir=getattr(a, "depth_dir", None),
-        camera_order="sorted", empty_cache_every=10, pipe=pipe)
+        camera_order="sorted", empty_cache_every=10,
+        label_stride=stride, pipe=pipe)
     print("[prune] " + bundle.summary())
     return bundle
 
