@@ -105,13 +105,8 @@ def _fill_model_defaults(dataset) -> None:
 # --------------------------------------------------------------------------- #
 # evaluation                                                                   #
 # --------------------------------------------------------------------------- #
-def _render_gsplat(v, gaussians, bg, sh_degree, features=None):
-    """gsplat RGB render ``[3,H,W]`` (same contract as ``render(...)['render']``).
-
-    ``features`` is the concatenated SH tensor.  It is passed in by the caller
-    so the expensive ``get_features()`` cat happens once per model, not once
-    per view (a several-GiB temporary on large CityGaussian models).
-    """
+def _render_gsplat(v, gaussians, bg, sh_degree):
+    """gsplat RGB render ``[3,H,W]`` (same contract as ``render(...)['render']``)."""
     import math
     from gsplat import rasterization
 
@@ -129,11 +124,9 @@ def _render_gsplat(v, gaussians, bg, sh_degree, features=None):
                            [0.0, fy, H / 2.0],
                            [0.0, 0.0, 1.0]], dtype=torch.float32, device="cuda")
 
-    if features is None:
-        features = gaussians.get_features
     rc, ra, _ = rasterization(
         gaussians.get_xyz, gaussians.get_rotation, gaussians.get_scaling,
-        gaussians.get_opacity.reshape(-1), features,
+        gaussians.get_opacity.reshape(-1), gaussians.get_features,
         vm[None], ks[None], W, H, sh_degree=sh_degree, backgrounds=None)
     a = ra[0]
     if a.dim() == 2:
@@ -204,13 +197,9 @@ def evaluate_split(gaussians, scene, dataset, pipe, views, name, store,
     n_band = 0
 
     with torch.no_grad():
-        # Materialise the SH concatenation once; the renderer otherwise
-        # rebuilds an [N, 16, 3] temporary for every view.
-        gsplat_features = (gaussians.get_features if backend == "gsplat" else None)
         for v in views:
             if backend == "gsplat":
-                img = _render_gsplat(v, gaussians, bg, gaussians.max_sh_degree,
-                                     features=gsplat_features)
+                img = _render_gsplat(v, gaussians, bg, gaussians.max_sh_degree)
             else:
                 from gaussian_renderer import render as _render   # lazy: Inria ext
                 img = _render(v, gaussians, pipe, bg)["render"]

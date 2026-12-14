@@ -62,6 +62,9 @@ launch() {
   if [[ "${SCIART_FORCE_DATASET:-0}" == "1" ]]; then
     extra+=(--env "SCIART_FORCE_DATASET=1")
   fi
+  if [[ "${SCIART_WITH_IMAGES:-0}" == "1" ]]; then
+    extra+=(--env "SCIART_WITH_IMAGES=1")
+  fi
   echo "launching ${BOOTSTRAP} on ${SESSION} (phase=${PHASE}) ..."
   colab exec -s "${SESSION}" --timeout 0 "${extra[@]}" -f "${BOOTSTRAP}"
 }
@@ -203,6 +206,7 @@ environment:
   SCIART_BRANCH      default: current git branch
   SCIART_DATASET_SOURCE  prepared dataset dir or zip override
   SCIART_FORCE_DATASET=1 re-extract the local dataset
+  SCIART_WITH_IMAGES=1 restore dataset/images for eval/metrics
   SCIART_GPU         default: L4
 EOF
 }

@@ -57,46 +57,6 @@ def _read_train_seconds(model_dir: str | Path) -> Optional[float]:
         return None
 
 
-def _git_sha() -> Optional[str]:
-    try:
-        return subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-            text=True).strip()
-    except Exception:
-        return None
-
-
-def _gpu_info() -> dict:
-    """GPU / torch provenance; imports torch lazily so the module stays cheap."""
-    try:
-        import torch
-        out = {
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
-        }
-        if torch.cuda.is_available():
-            out["gpu"] = torch.cuda.get_device_name(0)
-            out["gpu_total_gib"] = round(
-                torch.cuda.get_device_properties(0).total_memory / 2 ** 30, 2)
-        return out
-    except Exception:
-        return {}
-
-
-def _write_json_atomic(path: str | Path, data: dict) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-    os.replace(tmp, path)
-
-
 # --------------------------------------------------------------------------- #
 # row shaping                                                                  #
 # --------------------------------------------------------------------------- #
@@ -157,88 +117,6 @@ def append_row(row: dict, csv_path: str | Path) -> None:
 # --------------------------------------------------------------------------- #
 # extraction                                                                   #
 # --------------------------------------------------------------------------- #
-def build_eval_cmd(model_dir: str | Path, *, iteration: int = -1,
-                   json_out: str | Path,
-                   lpips_net: str = "vgg",
-                   label_adapter: Optional[str] = None,
-                   label_dir: Optional[str] = None,
-                   source_path: Optional[str] = None,
-                   no_images: bool = False,
-                   backend: str = "inria",
-                   boundary_band: int = 4,
-                   classes: Optional[Sequence[int]] = None,
-                   skip_train: bool = False,
-                   skip_test: bool = False,
-                   python: str = sys.executable) -> List[str]:
-    """The ``eval_worldsplat.py`` command line used by every metric path."""
-    cmd = [python, "eval_worldsplat.py", "-m", str(model_dir),
-           "--iteration", str(iteration), "--json_out", str(json_out),
-           "--lpips_net", lpips_net,
-           "--backend", str(backend),
-           "--boundary_band", str(int(boundary_band))]
-    if label_adapter:
-        cmd += ["--label_adapter", str(label_adapter)]
-    if label_dir:
-        cmd += ["--label_dir", str(label_dir)]
-    if source_path:
-        cmd += ["--source_path", str(source_path)]
-    if no_images:
-        cmd += ["--no_images"]
-    if skip_train:
-        cmd += ["--skip_train"]
-    if skip_test:
-        cmd += ["--skip_test"]
-    if classes:
-        cmd += ["--classes", ",".join(str(int(c)) for c in classes)]
-    return cmd
-
-
-def finalize_eval(model_dir: str | Path, json_path: str | Path, *,
-                  run_id: Optional[str] = None,
-                  name: Optional[str] = None,
-                  eval_seconds: Optional[float] = None,
-                  iteration: int = -1,
-                  no_images: bool = False,
-                  backend: str = "inria",
-                  boundary_band: int = 4,
-                  classes: Optional[Sequence[int]] = None,
-                  lpips_net: str = "vgg",
-                  skip_train: bool = False,
-                  skip_test: bool = False,
-                  write: bool = True) -> dict:
-    """Add provenance/protocol metadata to a raw ``eval_worldsplat`` JSON."""
-    model_dir = Path(model_dir)
-    json_path = Path(json_path)
-    data = json.loads(json_path.read_text())
-    rec_path = model_dir / "recovery_report.json"
-    if rec_path.exists():
-        try:
-            data["recovery"] = json.loads(rec_path.read_text())
-        except (OSError, ValueError):
-            pass
-    if eval_seconds is not None:
-        data["eval_seconds"] = eval_seconds
-    data["train_seconds"] = _read_train_seconds(model_dir)
-    data["run_id"] = run_id or model_dir.name
-    data["name"] = name or data["run_id"]
-    data["git_sha"] = _git_sha()
-    data.update({k: v for k, v in _gpu_info().items() if k not in data})
-    data["eval_protocol"] = {
-        "script": "eval_worldsplat.py",
-        "no_images": bool(no_images),
-        "backend": str(backend),
-        "boundary_band": int(boundary_band),
-        "classes": [int(c) for c in classes] if classes else None,
-        "lpips_net": lpips_net,
-        "skip_train": bool(skip_train),
-        "skip_test": bool(skip_test),
-        "iteration": int(iteration),
-    }
-    if write:
-        _write_json_atomic(json_path, data)
-    return data
-
-
 def extract_one(model_dir: str | Path, *, iteration: int = -1,
                 run_id: Optional[str] = None, name: Optional[str] = None,
                 csv_path: Optional[str | Path] = None,
@@ -247,35 +125,28 @@ def extract_one(model_dir: str | Path, *, iteration: int = -1,
                 label_adapter: Optional[str] = None,
                 label_dir: Optional[str] = None,
                 source_path: Optional[str] = None,
-                no_images: bool = False,
-                backend: str = "inria",
-                boundary_band: int = 4,
-                classes: Optional[Sequence[int]] = None,
-                skip_train: bool = False,
-                skip_test: bool = False,
-                json_out: Optional[str | Path] = None) -> Optional[dict]:
+                no_images: bool = False) -> Optional[dict]:
     """Evaluate ``model_dir`` and (optionally) append a CSV row. Returns the row.
 
     ``label_adapter``/``label_dir`` optionally override the label source used for
-    the band/interior metrics.  ``json_out`` persists the raw evaluator JSON
-    (instead of only a temp file) so a resumable job can aggregate later.
+    the band/interior metrics.
     """
     model_dir = Path(model_dir)
     if not skip_prepare:
         prepare(get_method("worldsplat"), workdir_root, dry=dry)
 
-    if json_out is None:
-        tmp = Path(tempfile.gettempdir()) / f"worldsplat_eval_{os.getpid()}.json"
-    else:
-        tmp = Path(json_out)
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-
-    cmd = build_eval_cmd(
-        model_dir, iteration=iteration, json_out=tmp, lpips_net=lpips_net,
-        label_adapter=label_adapter, label_dir=label_dir,
-        source_path=source_path, no_images=no_images, backend=backend,
-        boundary_band=boundary_band, classes=classes,
-        skip_train=skip_train, skip_test=skip_test)
+    tmp = Path(tempfile.gettempdir()) / f"worldsplat_eval_{os.getpid()}.json"
+    cmd = [sys.executable, "eval_worldsplat.py", "-m", str(model_dir),
+           "--iteration", str(iteration), "--json_out", str(tmp),
+           "--lpips_net", lpips_net]
+    if label_adapter:
+        cmd += ["--label_adapter", str(label_adapter)]
+    if label_dir:
+        cmd += ["--label_dir", str(label_dir)]
+    if source_path:
+        cmd += ["--source_path", str(source_path)]
+    if no_images:
+        cmd += ["--no_images"]
     print(f"[metrics] eval: {' '.join(cmd)}")
     if dry:
         return None
@@ -283,13 +154,15 @@ def extract_one(model_dir: str | Path, *, iteration: int = -1,
     subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
     eval_seconds = time.perf_counter() - t0
 
-    data = finalize_eval(
-        model_dir, tmp, run_id=run_id, name=name, eval_seconds=eval_seconds,
-        iteration=iteration, no_images=no_images, backend=backend,
-        boundary_band=boundary_band, classes=classes, lpips_net=lpips_net,
-        skip_train=skip_train, skip_test=skip_test,
-        write=json_out is not None)
-
+    data = json.loads(tmp.read_text())
+    rec_path = Path(model_dir) / "recovery_report.json"
+    if rec_path.exists():
+        try:
+            data["recovery"] = json.loads(rec_path.read_text())
+        except (OSError, ValueError):
+            pass
+    data["eval_seconds"] = eval_seconds
+    data["train_seconds"] = _read_train_seconds(model_dir)
     row = to_row(data, run_id=run_id, name=name)
     print(f"[metrics] {row}")
     if csv_path:

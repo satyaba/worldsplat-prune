@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import csv
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -18,184 +18,183 @@ def _unit(units, uid):
     return next(u for u in units if u.uid == uid)
 
 
-def _write_selection_artifacts(unit, *, ply=True):
+def _write_select_output(unit):
     base = unit.out_local
     base.mkdir(parents=True, exist_ok=True)
     (base / "prune_report.json").write_text("{}")
     (base / "keep_indices.npy").write_bytes(b"idx")
     (base / "keep_mask.npy").write_bytes(b"mask")
-    (base / "cfg_args").write_text("Namespace()\n")
     (base / "vote_bundle.npz").write_bytes(b"npz")
-    if ply:
-        p = base / "point_cloud" / "iteration_30000" / "point_cloud.ply"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"x" * 2048)
+    ply = base / "point_cloud" / "iteration_30000" / "point_cloud.ply"
+    ply.parent.mkdir(parents=True, exist_ok=True)
+    ply.write_bytes(b"x" * 2048)
 
 
-def test_phase_selection_is_small_and_dependency_closed(tmp_path: Path):
+def test_unit_graph_matches_manifest(tmp_path: Path):
+    cfg = _cfg(tmp_path, phase="full")
+    units = sj.build_units(cfg)
+    kinds = {k: sum(1 for u in units if u.kind == k) for k in
+             ("eval_original", "select", "recover", "metrics")}
+    assert kinds["eval_original"] == 1
+    assert kinds["select"] == 13
+    assert kinds["recover"] == 9
+    assert kinds["metrics"] == 22
+
+
+def test_phases_select_notebook_tiers(tmp_path: Path):
     cfg = _cfg(tmp_path, phase="smoke")
     units = sj.build_units(cfg)
-    selected = sj.select_units(cfg, units)
-    ids = [u.uid for u in selected]
-    assert ids[0].startswith("vote:")
-    assert "select:semantic" in ids
-    assert "eval:semantic_sciart" in ids
-    assert not any(u.kind == "recover" for u in selected)
-    assert len(selected) == 3
+    smoke = {u.uid for u in sj.select_units(cfg, units)}
+    assert smoke == {"eval_original", "select:semantic",
+                     "metrics:semantic_sciart"}
 
-    tier0 = sj.select_units(_cfg(tmp_path, phase="tier0"), units)
-    tier0_ids = {u.uid for u in tier0}
-    assert "select:coverage" in tier0_ids
-    assert "recover:coverage_rec_grow1" in tier0_ids
-    assert "select:area" not in tier0_ids
+    tier0 = {u.uid for u in sj.select_units(_cfg(tmp_path, phase="tier0"), units)}
+    assert "select:semantic" in tier0
+    assert "select:coverage" in tier0
+    assert "recover:coverage_rec_grow1" in tier0
+    assert "recover:semantic_rec_grow" in tier0
+    assert "metrics:coverage_sciart" in tier0
+    assert "select:area" not in tier0
+
+    full = sj.select_units(_cfg(tmp_path, phase="full"), units)
+    assert len(full) == 45
 
 
-def test_only_includes_matching_eval(tmp_path: Path):
-    cfg = _cfg(tmp_path, phase="full", only=("select:coverage",))
+def test_select_command_is_exactly_the_notebook_arm(tmp_path: Path):
+    cfg = _cfg(tmp_path)
     units = sj.build_units(cfg)
-    selected = {u.uid for u in sj.select_units(cfg, units)}
-    assert "select:coverage" in selected
-    assert "eval:coverage_sciart" in selected
-    assert "select:semantic" not in selected
+    unit = _unit(units, "select:semantic")
+    cmd = sj._cmd_for_unit(cfg, unit)
+    joined = " ".join(cmd)
+    assert "prune_model.py" in joined
+    assert "--no_images" in joined
+    assert "--source_path" in joined
+    assert "--vote_only" not in joined
+    assert "--vote_bundle_cache" not in joined
+    assert "--method" not in joined  # paper arm default
 
 
-def test_vote_groups_merge_identical_vote_settings(tmp_path: Path):
-    from experiments.runs import COVERAGE_RUNS
-
-    specs = [s for s in COVERAGE_RUNS.values() if s.tag == "sciart"]
-    groups = {sj._vote_group(s) for s in specs}
-    # edge-on and edge-off (geometry/random) are the only two groups.
-    assert len(groups) == 2
-    slugs = {sj._vote_slug(g) for g in groups}
-    assert len(slugs) == 2
-    assert all(s.startswith(("edge_", "noedge_")) for s in slugs)
+def test_eval_original_command_matches_cell_24(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    unit = _unit(sj.build_units(cfg), "eval_original")
+    joined = " ".join(sj._cmd_for_unit(cfg, unit))
+    assert "--backend gsplat" in joined
+    assert "--classes 2,3,4" in joined
+    assert "--boundary_band 4" in joined
+    assert "--no_images" in joined
 
 
-def test_state_roundtrip_and_local_fallback(tmp_path: Path):
+def test_dataset_source_prefers_recorded_zip(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    zip_path = cfg.drive_home / "raw" / "sciart" / "sciart_dataset.zip"
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    zip_path.write_bytes(b"zip")
+    # Even if a later directory appeared, the notebook's recorded source wins.
+    (cfg.drive_home / "sciart" / "dataset").mkdir(parents=True)
+    assert sj._dataset_source(cfg) == zip_path
+
+
+def test_local_output_requires_ply(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    unit = _unit(sj.build_units(cfg), "select:semantic")
+    _write_select_output(unit)
+    assert sj._local_ok(cfg, unit)
+    next(unit.out_local.glob("point_cloud/iteration_*/point_cloud.ply")).unlink()
+    assert not sj._local_ok(cfg, unit)
+
+
+def test_adopt_existing_notebook_output(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    state = sj.State(cfg)
+    state.data["run_meta"] = {
+        "algorithm": "a", "model_sha": "m", "dataset": {"path": "z"},
+    }
+    unit = _unit(sj.build_units(cfg), "select:semantic")
+    _write_select_output(unit)
+    assert sj._adopt(cfg, state, unit)
+    assert state.unit(unit.uid)["state"] == "done"
+    assert state.unit(unit.uid)["adopted"] is True
+
+
+def test_adopt_existing_metrics_row(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    state = sj.State(cfg)
+    state.data["run_meta"] = {"algorithm": "a", "model_sha": "m",
+                              "dataset": {"path": "z"}}
+    cfg.metrics_local.parent.mkdir(parents=True, exist_ok=True)
+    with open(cfg.metrics_local, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["Run ID"])
+        w.writeheader()
+        w.writerow({"Run ID": "semantic_sciart"})
+    unit = _unit(sj.build_units(cfg), "metrics:semantic_sciart")
+    assert sj._adopt(cfg, state, unit)
+    assert state.unit(unit.uid)["state"] == "done"
+
+
+def test_state_roundtrip(tmp_path: Path):
     cfg = _cfg(tmp_path)
     cfg.job_drive.mkdir(parents=True)
     cfg.job_local.mkdir(parents=True)
     state = sj.State(cfg)
-    state.update("select:semantic", state="done", duration_s=1.5)
+    state.update("select:semantic", state="done", duration_s=2)
     state.save()
-    assert cfg.state_drive.exists()
-    assert cfg.state_local.exists()
-
-    reloaded = sj.State(cfg)
-    assert reloaded.unit("select:semantic")["state"] == "done"
-    cfg.state_drive.unlink()
-    local_only = sj.State(cfg)
-    assert local_only.unit("select:semantic")["state"] == "done"
+    assert sj.State(cfg).unit("select:semantic")["state"] == "done"
 
 
-def test_local_artifact_validation_requires_ply(tmp_path: Path):
-    cfg = _cfg(tmp_path, phase="smoke")
-    units = sj.build_units(cfg)
-    unit = _unit(units, "select:semantic")
-    _write_selection_artifacts(unit, ply=True)
-    assert sj._local_ok(cfg, unit)
-    (next(unit.out_local.glob("point_cloud/iteration_*/point_cloud.ply"))).unlink()
-    assert not sj._local_ok(cfg, unit)
-
-
-def test_sync_tree_is_incremental_and_atomic(tmp_path: Path):
+def test_sync_tree_incremental(tmp_path: Path):
     src = tmp_path / "src"
     dst = tmp_path / "dst"
-    (src / "a").mkdir(parents=True)
-    (src / "a" / "x.json").write_text('{"a": 1}')
-    (src / "y.bin").write_bytes(b"y" * 10)
-    manifest = sj.sync_tree(src, dst)
-    assert manifest["a/x.json"]["size"] > 0
-    assert (dst / "a" / "x.json").read_text() == '{"a": 1}'
+    src.mkdir()
+    (src / "a.json").write_text('{"a": 1}')
+    m = sj.sync_tree(src, dst)
+    assert (dst / "a.json").read_text() == '{"a": 1}'
+    (src / "a.json").write_text('{"a": 2}')
+    sj.sync_tree(src, dst, m)
+    assert (dst / "a.json").read_text() == '{"a": 2}'
     assert not list(dst.rglob("*.tmp.*"))
 
-    (src / "a" / "x.json").write_text('{"a": 2}')
-    manifest2 = sj.sync_tree(src, dst, manifest)
-    assert (dst / "a" / "x.json").read_text() == '{"a": 2}'
-    assert manifest2["a/x.json"]["sha256"] != manifest["a/x.json"]["sha256"]
 
-
-def test_validate_paths_rejects_bad_json(tmp_path: Path):
-    p = tmp_path / "bad.json"
-    p.write_text("{not json")
-    assert sj._validate_paths([p])
-    p.write_text("{}")
-    assert not sj._validate_paths([p])
-
-
-@pytest.mark.skipif(os.name != "posix", reason="flock is POSIX-only")
-def test_runner_lock_excludes_second_runner(tmp_path: Path):
+def test_metrics_dedupe(tmp_path: Path):
     cfg = _cfg(tmp_path)
-    cfg.job_local.mkdir(parents=True)
-    first = sj.RunnerLock(cfg)
-    first.__enter__()
-    try:
-        with pytest.raises(RuntimeError):
-            with sj.RunnerLock(cfg):
-                pass
-    finally:
-        first.__exit__(None, None, None)
+    cfg.metrics_local.parent.mkdir(parents=True, exist_ok=True)
+    with open(cfg.metrics_local, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["Run ID", "Train PSNR"])
+        w.writeheader()
+        w.writerow({"Run ID": "x", "Train PSNR": 1})
+        w.writerow({"Run ID": "x", "Train PSNR": 2})
+    sj._dedupe_metrics(cfg)
+    with open(cfg.metrics_local, newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1 and rows[0]["Train PSNR"] == "2"
 
 
-def test_expected_drive_mirrors_local_relative_paths(tmp_path: Path):
-    cfg = _cfg(tmp_path, phase="smoke")
-    units = sj.build_units(cfg)
-    unit = _unit(units, "select:semantic")
-    _write_selection_artifacts(unit)
-    local = {p.relative_to(unit.out_local).as_posix()
-             for p in sj._expected_local(cfg, unit)}
-    drive = {p.relative_to(unit.out_drive).as_posix()
-             for p in sj._expected_drive(cfg, unit)}
-    assert drive == local
-
-
-def test_aggregate_rebuilds_metrics_csv(tmp_path: Path):
-    import argparse
-    import csv
-
-    cfg = _cfg(tmp_path)
-    cfg.eval_drive.mkdir(parents=True)
-    cfg.out_drive.mkdir(parents=True)
-    payload = {
-        "run_id": "semantic_sciart",
-        "name": "semantic",
-        "splits": {"train": {"psnr": 20.0, "ssim": 0.8, "lpips": 0.2,
-                             "psnr_boundary": 18.0, "psnr_interior": 21.0,
-                             "psnr_class_2": 19.0}},
-        "gpu": "NVIDIA L4",
-        "eval_protocol": {"no_images": True},
-        "git_sha": "deadbeef",
-    }
-    (cfg.eval_drive / "semantic_sciart.json").write_text(json.dumps(payload))
-    assert sj.cmd_aggregate(cfg, argparse.Namespace()) == 0
-    rows = list(csv.DictReader(open(cfg.metrics_out)))
-    assert len(rows) == 1
-    assert rows[0]["Run ID"] == "semantic_sciart"
-    assert rows[0]["GPU"] == "NVIDIA L4"
-    assert float(rows[0]["Train PSNR band"]) == 18.0
-
-
-def test_eval_protocol_change_only_resets_eval_units(tmp_path: Path):
+def test_adopt_drive_only_output(tmp_path: Path):
     cfg = _cfg(tmp_path)
     state = sj.State(cfg)
-    base = {
-        "git_sha": "sha1",
-        "model": {"sha256": "m1"},
-        "data": {"digest": "d1"},
-        "eval_protocol": {"backend": "gsplat"},
-    }
-    state.data["run_meta"] = base
-    state.update("select:semantic", state="done")
-    state.update("eval:semantic_sciart", state="done")
-    state.save()
+    state.data["run_meta"] = {"algorithm": "a", "model_sha": "m",
+                              "dataset": {"path": "z"}}
+    unit = _unit(sj.build_units(cfg), "select:coverage")
+    # write only to Drive, as the notebook's save_run did
+    unit.out_drive.mkdir(parents=True, exist_ok=True)
+    (unit.out_drive / "prune_report.json").write_text("{}")
+    (unit.out_drive / "keep_indices.npy").write_bytes(b"i")
+    (unit.out_drive / "keep_mask.npy").write_bytes(b"m")
+    (unit.out_drive / "vote_bundle.npz").write_bytes(b"v")
+    ply = unit.out_drive / "point_cloud" / "iteration_30000" / "point_cloud.ply"
+    ply.parent.mkdir(parents=True, exist_ok=True)
+    ply.write_bytes(b"x" * 2048)
+    assert sj._adopt(cfg, state, unit)
+    assert sj._local_ok(cfg, unit)
+    assert state.unit(unit.uid)["adopted"] is True
 
-    changed = dict(base)
-    changed["eval_protocol"] = {"backend": "inria"}
-    sj._apply_meta_change(cfg, state, changed)
-    assert state.unit("select:semantic")["state"] == "done"
-    assert state.unit("eval:semantic_sciart")["state"] == "pending"
 
-    changed2 = dict(changed)
-    changed2["git_sha"] = "sha2"
-    sj._apply_meta_change(cfg, state, changed2)
-    assert state.unit("select:semantic")["state"] == "pending"
+def test_adopt_eval_original_json(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    state = sj.State(cfg)
+    state.data["run_meta"] = {"algorithm": "a", "model_sha": "m",
+                              "dataset": {"path": "z"}}
+    unit = _unit(sj.build_units(cfg), "eval_original")
+    unit.out_drive.parent.mkdir(parents=True, exist_ok=True)
+    unit.out_drive.write_text('{"splits": {}}')
+    assert sj._adopt(cfg, state, unit)
+    assert unit.out_local.exists()

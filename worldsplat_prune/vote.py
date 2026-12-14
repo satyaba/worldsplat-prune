@@ -179,12 +179,6 @@ def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
     ``invdepth`` is the rasterizer's α-weighted inverse-depth map (``[H, W]``),
     used for the occlusion test and as the default geometry-edge depth source.
     Imported lazily so this module stays importable without the CUDA rasterizer.
-
-    The vote only needs ``radii`` and rendered depth, **not** RGB.  Passing a
-    constant ``override_color`` avoids ``GaussianModel.get_features()``, which
-    otherwise concatenates the DC and SH-rest tensors into a fresh
-    ``[N, 16, 3]`` tensor for every view.  On a large CityGaussian model that
-    temporary is several GiB and is the dominant cause of OOMs during the vote.
     """
     from gaussian_renderer import render as _render
 
@@ -193,14 +187,9 @@ def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
     if bg is None:
         bg = torch.zeros(3, dtype=torch.float32, device=gaussians.get_xyz.device)
 
-    xyz = gaussians.get_xyz
-    flat_color = torch.zeros((xyz.shape[0], 3), dtype=xyz.dtype, device=xyz.device)
-
     @torch.no_grad()
     def fn(cam: Any):
-        # override_color -> colors_precomp, so the renderer never materialises
-        # the concatenated SH feature tensor.
-        pkg = _render(cam, gaussians, pipe, bg, override_color=flat_color)
+        pkg = _render(cam, gaussians, pipe, bg)
         return pkg["radii"], pkg.get("depth")
 
     return fn
@@ -290,7 +279,6 @@ def vote_classes_over_views(gaussians, cameras, store, *,
                             chunk: int = 200_000,
                             camera_order: str = "sorted",
                             empty_cache_every: int = 0,
-                            label_stride: int = 0,
                             render_fn: Optional[Callable[[Any], Any]] = None,
                             pipe=None, bg=None) -> VoteBundle:
     """Recompute the per-Gaussian semantic signature from per-view maps.
@@ -326,14 +314,6 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     empty_cache_every
         If > 0 and running on CUDA, call ``torch.cuda.empty_cache()`` every
         this many views. Used to limit allocator fragmentation on long scenes.
-    label_stride
-        Composite-id stride (``class = id // stride``).  When > 0, majority
-        votes are grouped by **class** and the emitted id is the canonical
-        class-only composite ``class * stride + 1``.  This bounds the histogram
-        to the number of classes; instance-tagged maps would otherwise grow an
-        ``N x K`` tensor with every new instance and OOM on large scenes.
-        ``0`` keeps raw ids (used by the CPU unit tests and non-composite
-        adapters).
     render_fn, pipe, bg
         For ``visibility="render"``: an injected ``cam -> (radii, invdepth)``
         provider (a bare ``radii`` tensor is also accepted), or a
@@ -449,15 +429,6 @@ def vote_classes_over_views(gaussians, cameras, store, *,
             n_inframe[start:stop] += sample_ok.to(torch.long)
 
             lab = _gather_flat(flat_label, idx, sample_ok, torch.long)
-            if label_stride > 0:
-                # Collapse (class, instance) composites to class-only ids
-                # before voting.  Class-only input is unchanged; instance
-                # input stops the histogram from growing without bound.
-                cls = torch.where(lab > 0, lab // int(label_stride),
-                                  torch.zeros_like(lab))
-                lab = torch.where(cls > 0,
-                                  cls * int(label_stride) + 1,
-                                  torch.zeros_like(lab))
             dtv = _gather_flat(flat_dt, idx, sample_ok, torch.float32)
 
             if mask_margin > 0.0:
