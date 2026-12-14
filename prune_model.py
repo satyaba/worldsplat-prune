@@ -101,7 +101,7 @@ def _resolve_band(a):
     return a.band
 
 
-def _load_scene_no_images(dataset, iteration):
+def _load_scene_no_images(dataset, iteration, load_features=True):
     """Load the Gaussians + a lightweight camera list from ``sparse/0``.
 
     The vote only needs camera poses/intrinsics, the label maps and the Gaussian
@@ -122,7 +122,8 @@ def _load_scene_no_images(dataset, iteration):
     gaussians = GaussianModel(dataset.sh_degree)
     pc_dir = os.path.join(dataset.model_path, "point_cloud")
     it = searchForMaxIteration(pc_dir) if iteration in (None, -1) else iteration
-    gaussians.load_ply(os.path.join(pc_dir, f"iteration_{it}", "point_cloud.ply"))
+    gaussians.load_ply(os.path.join(pc_dir, f"iteration_{it}", "point_cloud.ply"),
+                       load_features=load_features)
 
     scene_io = sio.load_colmap_scene(os.path.join(dataset.source_path, "sparse", "0"))
     cams, centers = [], []
@@ -152,7 +153,10 @@ def load_model_and_scene(dataset, iteration, a):
     _fill_model_defaults(dataset)
 
     if getattr(a, "no_images", False):
-        gaussians, scene = _load_scene_no_images(dataset, iteration)
+        # `--vote_only` never reads SH features: the renderer uses
+        # override_color, so skip the multi-GB feature tensors entirely.
+        gaussians, scene = _load_scene_no_images(
+            dataset, iteration, load_features=not getattr(a, "vote_only", False))
     else:
         gaussians = GaussianModel(dataset.sh_degree)
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
