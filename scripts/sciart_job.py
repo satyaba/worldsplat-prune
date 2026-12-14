@@ -1815,9 +1815,11 @@ def write_manifest(cfg: Config, state: State) -> None:
 # commands                                                                      #
 # --------------------------------------------------------------------------- #
 def cmd_setup(cfg: Config, args: argparse.Namespace) -> int:
-    state, meta = setup(cfg)
-    _write_status(cfg, state)
-    write_manifest(cfg, state)
+    with RunnerLock(cfg):
+        state = State(cfg)
+        state, meta = setup(cfg, state)
+        _write_status(cfg, state)
+        write_manifest(cfg, state)
     print(json.dumps(meta, indent=2))
     return 0
 
