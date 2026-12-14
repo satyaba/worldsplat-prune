@@ -56,6 +56,12 @@ launch() {
   if [[ -n "${SCIART_BRANCH:-}" ]]; then
     extra+=(--env "SCIART_BRANCH=${SCIART_BRANCH}")
   fi
+  if [[ -n "${SCIART_DATASET_SOURCE:-}" ]]; then
+    extra+=(--env "SCIART_DATASET_SOURCE=${SCIART_DATASET_SOURCE}")
+  fi
+  if [[ "${SCIART_FORCE_DATASET:-0}" == "1" ]]; then
+    extra+=(--env "SCIART_FORCE_DATASET=1")
+  fi
   echo "launching ${BOOTSTRAP} on ${SESSION} (phase=${PHASE}) ..."
   colab exec -s "${SESSION}" --timeout 0 "${extra[@]}" -f "${BOOTSTRAP}"
 }
@@ -195,6 +201,8 @@ environment:
   SCIART_DRIVE_HOME  default: /content/drive/MyDrive/Magister/Thesis/Script
   SCIART_PHASE       default: tier0 (smoke|tier0|tier1|full|selection|recovery)
   SCIART_BRANCH      default: current git branch
+  SCIART_DATASET_SOURCE  prepared dataset dir or zip override
+  SCIART_FORCE_DATASET=1 re-extract the local dataset
   SCIART_GPU         default: L4
 EOF
 }

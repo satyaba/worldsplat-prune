@@ -220,6 +220,8 @@ class Config:
     max_units: int = 0
     only: Tuple[str, ...] = ()
     update_repo: bool = False
+    dataset_source: Optional[Path] = None
+    force_dataset: bool = False
     python: str = sys.executable
 
     # filled by setup
@@ -368,6 +370,13 @@ def config_from_args(args: argparse.Namespace) -> Config:
         max_units=int(getattr(args, "max_units", 0) or 0),
         only=tuple(getattr(args, "only", ()) or ()),
         update_repo=bool(getattr(args, "update_repo", False)),
+        dataset_source=(
+            Path(args.dataset_source).expanduser()
+            if getattr(args, "dataset_source", None)
+            else (Path(os.environ["SCIART_DATASET_SOURCE"]).expanduser()
+                  if os.environ.get("SCIART_DATASET_SOURCE") else None)),
+        force_dataset=bool(getattr(args, "force_dataset", False)
+                           or os.environ.get("SCIART_FORCE_DATASET") == "1"),
         python=sys.executable,
     )
     if getattr(args, "no_images", None) is False:
@@ -1165,7 +1174,22 @@ def _ensure_dataset(cfg: Config) -> None:
     def essentials_ok(p: Path) -> bool:
         return (p / "sparse" / "0").exists() and (p / "semantic_composite").exists()
 
-    src_dir = _first_existing(_dataset_dir_candidates(cfg))
+    if cfg.force_dataset and cfg.dataset_dir.exists():
+        _log(f"removing {cfg.dataset_dir} (--force-dataset)")
+        shutil.rmtree(cfg.dataset_dir, ignore_errors=True)
+
+    source = cfg.dataset_source
+    zip_override: Optional[Path] = None
+    if source is not None:
+        if source.is_dir():
+            src_dir: Optional[Path] = source
+        elif source.is_file():
+            src_dir = None
+            zip_override = source
+        else:
+            raise FileNotFoundError(f"--dataset-source not found: {source}")
+    else:
+        src_dir = _first_existing(_dataset_dir_candidates(cfg))
     images = cfg.dataset_dir / "images"
 
     if src_dir is not None:
@@ -1183,7 +1207,7 @@ def _ensure_dataset(cfg: Config) -> None:
             copy_tree_missing(src_dir / "images", images)
 
     if cfg.with_images and not images.exists():
-        zip_path = _first_existing(_dataset_zip_candidates(cfg))
+        zip_path = zip_override or _first_existing(_dataset_zip_candidates(cfg))
         if zip_path is not None:
             _log(f"extracting dataset/images from {zip_path}")
             with zipfile.ZipFile(zip_path) as z:
@@ -1197,7 +1221,7 @@ def _ensure_dataset(cfg: Config) -> None:
                     copy_tree_missing(found[0], images)
 
     if not essentials_ok(cfg.dataset_dir):
-        zip_path = _first_existing(_dataset_zip_candidates(cfg))
+        zip_path = zip_override or _first_existing(_dataset_zip_candidates(cfg))
         if zip_path is None:
             raise FileNotFoundError(
                 f"dataset missing ({cfg.dataset_dir}) and no dataset dir/zip "
@@ -1242,6 +1266,27 @@ def _ensure_dataset(cfg: Config) -> None:
             if n_src > n_dst:
                 _log(f"warning: images restore is incomplete "
                      f"({n_dst}/{n_src} files); re-run setup to finish it")
+
+
+def _dataset_preflight(cfg: Config) -> None:
+    """Log camera resolution and label cardinality; catch instance-tagged maps."""
+    try:
+        import numpy as np
+        from worldsplat_prune.prep import scene_io as sio
+        scene = sio.load_colmap_scene(cfg.dataset_dir / "sparse" / "0")
+        c = scene.cameras[0]
+        labels = sorted((cfg.dataset_dir / "semantic_composite").glob("*.npy"))
+        unique_ids = None
+        if labels:
+            unique_ids = int(len(np.unique(np.load(labels[0]))))
+        _log(f"dataset preflight: camera {int(c.width)}x{int(c.height)} | "
+             f"labels={len(labels)} | first_unique_ids={unique_ids}")
+        if unique_ids is not None and unique_ids > 64:
+            _log("warning: labels look instance-tagged (>64 unique ids). "
+                 "Latest vote collapses to class ids; class-only labels are "
+                 "preferred. Check --dataset-source / the prepared zip.")
+    except Exception as exc:
+        _log(f"warning: dataset preflight failed: {exc}")
 
 
 def _ensure_cfg_args(cfg: Config) -> None:
@@ -1401,6 +1446,7 @@ def setup(cfg: Config, state: Optional[State] = None) -> Tuple[State, dict]:
     _ensure_model(cfg)
     _log("setup: dataset")
     _ensure_dataset(cfg)
+    _dataset_preflight(cfg)
     _ensure_cfg_args(cfg)
     _ensure_base_link(cfg)
 
@@ -2101,6 +2147,11 @@ def _add_common(p: argparse.ArgumentParser) -> None:
                    help="restore dataset/images (needed for eval GT frames)")
     p.add_argument("--no-images", dest="with_images", action="store_false",
                    help="do not restore dataset/images")
+    p.add_argument("--dataset-source", default=None,
+                   help="prepared dataset directory or zip to restore "
+                        "(override the Drive candidate search)")
+    p.add_argument("--force-dataset", action="store_true",
+                   help="remove the local dataset and restore it again")
     p.add_argument("--min-free-gb", type=float, default=20.0)
     p.add_argument("--stale-after", type=int, default=300)
     p.add_argument("--force", action="store_true")
