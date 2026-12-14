@@ -161,8 +161,13 @@ def load_model_and_scene(dataset, iteration, a):
         gaussians = GaussianModel(dataset.sh_degree)
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
     cams = scene.getTrainCameras()
+    if cams:
+        c0 = cams[0]
+        print(f"[prune] camera 0: {int(c0.image_width)}x{int(c0.image_height)} "
+              f"| {len(cams)} train cameras")
     print(f"[prune] {gaussians.get_xyz.shape[0]} gaussians | "
-          f"{len(cams)} train cameras | extent {scene.cameras_extent:.3f}")
+          f"{len(cams)} train cameras | extent {scene.cameras_extent:.3f} | "
+          f"sh_features={'loaded' if getattr(gaussians, '_features_dc', None) is not None else 'skipped'}")
     return gaussians, scene
 
 
