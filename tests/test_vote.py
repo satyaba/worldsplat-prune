@@ -514,3 +514,28 @@ if __name__ == "__main__":
                 print(f"FAIL {name}")
                 traceback.print_exc()
     sys.exit(1 if failures else 0)
+
+
+def test_make_render_fn_uses_constant_override_color(monkeypatch):
+    """The vote must not materialise get_features() for every view."""
+    import types
+
+    class _G:
+        get_xyz = torch.zeros((3, 3), dtype=torch.float32)
+
+    calls = {}
+
+    def _fake_render(cam, gaussians, pipe, bg, **kw):
+        calls.update(kw)
+        return {"radii": torch.ones(3), "depth": torch.zeros(2, 2)}
+
+    mod = types.ModuleType("gaussian_renderer")
+    mod.render = _fake_render
+    monkeypatch.setitem(sys.modules, "gaussian_renderer", mod)
+
+    fn = V.make_render_fn(_G())
+    radii, depth = fn(object())
+    assert "override_color" in calls
+    assert calls["override_color"].shape == (3, 3)
+    assert radii.shape == (3,)
+    assert depth.shape == (2, 2)

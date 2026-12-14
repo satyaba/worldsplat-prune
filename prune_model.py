@@ -257,7 +257,7 @@ def compute_vote_bundle(gaussians, scene, dataset, pipe, a):
         edge_abs_tol=getattr(a, "edge_abs_tol", su.DEFAULT_EDGE_ABS_TOL),
         edge_occlusion_only=getattr(a, "edge_occlusion_only", False),
         depth_dir=getattr(a, "depth_dir", None),
-        camera_order="sorted", empty_cache_every=100, pipe=pipe)
+        camera_order="sorted", empty_cache_every=10, pipe=pipe)
     print("[prune] " + bundle.summary())
     return bundle
 

@@ -179,6 +179,12 @@ def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
     ``invdepth`` is the rasterizer's α-weighted inverse-depth map (``[H, W]``),
     used for the occlusion test and as the default geometry-edge depth source.
     Imported lazily so this module stays importable without the CUDA rasterizer.
+
+    The vote only needs ``radii`` and rendered depth, **not** RGB.  Passing a
+    constant ``override_color`` avoids ``GaussianModel.get_features()``, which
+    otherwise concatenates the DC and SH-rest tensors into a fresh
+    ``[N, 16, 3]`` tensor for every view.  On a large CityGaussian model that
+    temporary is several GiB and is the dominant cause of OOMs during the vote.
     """
     from gaussian_renderer import render as _render
 
@@ -187,9 +193,14 @@ def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
     if bg is None:
         bg = torch.zeros(3, dtype=torch.float32, device=gaussians.get_xyz.device)
 
+    xyz = gaussians.get_xyz
+    flat_color = torch.zeros((xyz.shape[0], 3), dtype=xyz.dtype, device=xyz.device)
+
     @torch.no_grad()
     def fn(cam: Any):
-        pkg = _render(cam, gaussians, pipe, bg)
+        # override_color -> colors_precomp, so the renderer never materialises
+        # the concatenated SH feature tensor.
+        pkg = _render(cam, gaussians, pipe, bg, override_color=flat_color)
         return pkg["radii"], pkg.get("depth")
 
     return fn

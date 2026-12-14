@@ -264,6 +264,14 @@ stdout.  For a build error, the real compiler message is usually in the last
 lines of `pip wheel`; run the failing submodule's
 `python setup.py build_ext --inplace` on the VM to surface it.
 
+**Vote OOMs on an L4 (large CityGaussian model)**
+The vote renderer no longer materialises `GaussianModel.get_features()` (an
+`[N, 16, 3]` SH concatenation) for every view; it renders with a constant
+`override_color` because the vote only needs `radii` + depth.  Eval also caches
+the concatenated SH features once per model instead of once per view.  If a
+very large model still OOMs, use an A100 or re-prepare the dataset at a coarser
+`RENDER_RES` (the prepare notebook defaults to 4).
+
 **Eval fails with a missing image**
 `--no_images` still needs `DATASET_DIR/images` for GT.  Re-run setup with
 `--with-images` (default) and confirm the dataset directory contains images
