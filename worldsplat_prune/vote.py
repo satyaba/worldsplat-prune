@@ -187,6 +187,7 @@ def make_render_fn(gaussians, pipe=None, bg=None) -> Callable[[Any], tuple]:
     if bg is None:
         bg = torch.zeros(3, dtype=torch.float32, device=gaussians.get_xyz.device)
 
+    @torch.no_grad()
     def fn(cam: Any):
         pkg = _render(cam, gaussians, pipe, bg)
         return pkg["radii"], pkg.get("depth")
@@ -277,6 +278,7 @@ def vote_classes_over_views(gaussians, cameras, store, *,
                             depth_dir: Optional[str] = None,
                             chunk: int = 200_000,
                             camera_order: str = "sorted",
+                            empty_cache_every: int = 0,
                             render_fn: Optional[Callable[[Any], Any]] = None,
                             pipe=None, bg=None) -> VoteBundle:
     """Recompute the per-Gaussian semantic signature from per-view maps.
@@ -309,6 +311,9 @@ def vote_classes_over_views(gaussians, cameras, store, *,
         Gaussian-chunk size for the sample/accumulate step (memory bound).
     camera_order
         ``"sorted"`` (deterministic, default) or ``"given"``.
+    empty_cache_every
+        If > 0 and running on CUDA, call ``torch.cuda.empty_cache()`` every
+        this many views. Used to limit allocator fragmentation on long scenes.
     render_fn, pipe, bg
         For ``visibility="render"``: an injected ``cam -> (radii, invdepth)``
         provider (a bare ``radii`` tensor is also accepted), or a
@@ -339,9 +344,14 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     if visibility == "render" and render_fn is None:
         render_fn = make_render_fn(gaussians, pipe=pipe, bg=bg)
 
-    collect = (vote == "majority")
-    vote_idx: List[torch.Tensor] = []
-    vote_lab: List[torch.Tensor] = []
+    # Majority votes are accumulated as a compact per-Gaussian histogram
+    # (N x K, K = number of observed labels, ~9 for class-only maps) instead of
+    # storing every (gaussian, label) sample for all views.  The old list +
+    # torch.cat/torch.unique path was O(views * visible Gaussians) and OOMed on
+    # long scenes.
+    label_to_col: dict[int, int] = {}
+    label_ids: list[int] = []
+    counts = torch.zeros((N, 0), dtype=torch.int32, device=device)
 
     n_processed = 0
     n_occluded = 0
@@ -350,7 +360,7 @@ def vote_classes_over_views(gaussians, cameras, store, *,
     edge_sources: set = set()
     edge_enabled = float(edge_tol) > 0.0
 
-    for cam in cams:
+    for vi, cam in enumerate(cams):
         sem = store.get(cam.image_name, int(cam.image_height), int(cam.image_width))
         if sem is None:
             continue
@@ -363,7 +373,8 @@ def vote_classes_over_views(gaussians, cameras, store, *,
         u_all, v_all, w_all, inb_all = project_centers(xyz_all, cam)
 
         if visibility == "render":
-            out = render_fn(cam)
+            with torch.no_grad():
+                out = render_fn(cam)
             if isinstance(out, tuple):
                 radii_all, invdepth = out
             else:
@@ -466,10 +477,23 @@ def vote_classes_over_views(gaussians, cameras, store, *,
                 match = lab_sel & (lab == t1)
                 top1_cnt[start:stop] += match.to(torch.long)
 
-            if collect and lab_sel.any():
-                nz = torch.nonzero(lab_sel, as_tuple=False).squeeze(1)
-                vote_idx.append((nz + start).to(torch.long))
-                vote_lab.append(lab[nz].to(torch.long))
+            if vote == "majority" and lab_sel.any():
+                gidx = torch.nonzero(lab_sel, as_tuple=False).squeeze(1) + start
+                labels = lab[lab_sel].to(torch.long)
+                for lab_val in torch.unique(labels).tolist():
+                    if lab_val not in label_to_col:
+                        label_to_col[lab_val] = len(label_ids)
+                        label_ids.append(int(lab_val))
+                        counts = torch.cat(
+                            [counts, torch.zeros((N, 1), dtype=torch.int32,
+                                                 device=device)], dim=1)
+                    col = label_to_col[lab_val]
+                    mask = labels == int(lab_val)
+                    counts[gidx[mask], col] += 1
+
+        if (int(empty_cache_every) > 0 and device.type == "cuda"
+                and (vi + 1) % int(empty_cache_every) == 0):
+            torch.cuda.empty_cache()
 
     n_lab = tot - void
     seen = tot > 0
@@ -477,17 +501,26 @@ def vote_classes_over_views(gaussians, cameras, store, *,
 
     # ---- vote reduction -------------------------------------------------- #
     if vote == "majority":
-        if vote_idx:
-            vi = torch.cat(vote_idx)
-            vl = torch.cat(vote_lab)
-            seg_raw, topcount = _reduce_majority(vi, vl, N)
-        else:
+        if counts.shape[1] == 0:
             seg_raw = torch.zeros(N, dtype=torch.long, device=device)
             topcount = torch.zeros(N, dtype=torch.long, device=device)
+        else:
+            topcount, topcol = counts.max(dim=1)
+            topcount = topcount.to(torch.long)
+            # A Gaussian is decided only when its top count is unique; ties
+            # and never-voted Gaussians remain void.
+            is_max = counts == topcount.to(counts.dtype).unsqueeze(1)
+            n_max = is_max.sum(dim=1)
+            winner = (n_max == 1) & (topcount > 0)
+            label_t = torch.tensor(label_ids, dtype=torch.long, device=device)
+            seg_raw = torch.zeros(N, dtype=torch.long, device=device)
+            seg_raw[winner] = label_t[topcol[winner]]
         numer = topcount.to(torch.float32)
     else:
         seg_raw = top1
         numer = top1_cnt.to(torch.float32)
+
+    del counts  # free the N x K histogram before the downstream O(N) maps
 
     seg = torch.where(keep, seg_raw, torch.zeros_like(seg_raw))
     denom = tot.to(torch.float32).clamp_min(1.0)

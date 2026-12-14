@@ -169,6 +169,29 @@ def test_vote_first_matches_spec():
     assert abs(b.purity[1].item() - 2 / 3) < 1e-6
 
 
+def test_majority_streaming_chunks():
+    g, cams, store = _setup()
+    b = V.vote_classes_over_views(g, cams, store, visibility="project",
+                                  vote="majority", min_views=1, chunk=1)
+    assert b.seg.tolist() == [5, 7, 0]
+    assert b.n_views.tolist() == [3, 3, 0]
+
+
+def test_majority_three_way_tie_is_void():
+    maps = {}
+    for name, lab in (("A", 5), ("B", 7), ("C", 9)):
+        m = np.zeros((4, 4), dtype=np.int32)
+        m[2, 2] = lab
+        maps[name] = m
+    store = SemanticStore(_MapAdapter(maps), device="cpu")
+    g = _Gaussians([[0.0, 0.0, 0.0]])
+    res = V.vote_classes_over_views(g, [_Cam(n, 4, 4) for n in maps], store,
+                                    visibility="project", vote="majority",
+                                    min_views=1)
+    assert res.seg.tolist() == [0]
+    assert res.purity.tolist() == [0.0]
+
+
 def test_majority_tie_is_void():
     a = np.zeros((4, 4), dtype=np.int32); a[2, 2] = 5
     b_ = np.zeros((4, 4), dtype=np.int32); b_[2, 2] = 9
@@ -207,6 +230,27 @@ def test_render_visibility_counts_offframe_as_void():
     # g2 is visible (radii>0) but its centre is off-frame -> void every view
     assert b.n_views.tolist() == [3, 3, 3]
     assert b.boundary_dist[2].item() == 1.0
+
+
+def test_render_fn_runs_without_grad():
+    g, cams, store = _setup(views=("A",))
+
+    def render_fn(_cam):
+        assert not torch.is_grad_enabled()
+        return torch.ones(3, dtype=torch.int32)
+
+    res = V.vote_classes_over_views(g, cams, store, visibility="render",
+                                    vote="majority", min_views=1,
+                                    render_fn=render_fn)
+    assert res.seg.tolist() == [5, 7, 0]
+
+
+def test_empty_cache_every_cpu_noop():
+    g, cams, store = _setup()
+    res = V.vote_classes_over_views(g, cams, store, visibility="project",
+                                    vote="majority", min_views=1,
+                                    empty_cache_every=1)
+    assert res.seg.tolist() == [5, 7, 0]
 
 
 def test_render_visibility_excludes_zero_radius():
