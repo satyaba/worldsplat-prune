@@ -135,6 +135,35 @@ cmd_head() {
   head -n 60 "${local_log}"
 }
 
+cmd_local_tail() {
+  need_colab
+  local unit="${1:-}"
+  [[ -n "${unit}" ]] || die "usage: $0 local-tail <unit>"
+  local remote="/content/sciart/job/logs/${unit}.log"
+  local local_log="${TMPDIR:-/tmp}/sciart_${unit}.live.log"
+  colab download -s "${SESSION}" "${remote}" "${local_log}"
+  tail -n 80 "${local_log}"
+}
+
+cmd_local_head() {
+  need_colab
+  local unit="${1:-}"
+  [[ -n "${unit}" ]] || die "usage: $0 local-head <unit>"
+  local remote="/content/sciart/job/logs/${unit}.log"
+  local local_log="${TMPDIR:-/tmp}/sciart_${unit}.live.log"
+  colab download -s "${SESSION}" "${remote}" "${local_log}"
+  head -n 60 "${local_log}"
+}
+
+cmd_logs() {
+  need_colab
+  echo "== VM local logs (/content/sciart/job/logs) =="
+  colab ls -s "${SESSION}" /content/sciart/job/logs || true
+  echo
+  echo "== Drive logs (${JOB_DIR}/logs) =="
+  colab ls -s "${SESSION}" "${JOB_DIR}/logs" || true
+}
+
 cmd_stop() {
   need_colab
   colab stop -s "${SESSION}"
@@ -153,7 +182,10 @@ commands:
   resume [L4|A100]  stop the old session, then start with --force
   status            download and print the Drive status dashboard
   tail <unit>       download and tail one unit log (e.g. select:semantic)
-  head <unit>       download and show the start of a unit log
+  head <unit>       download and show the start of a completed unit log
+  local-head <unit>  show the VM-local log while the unit is still running
+  local-tail <unit>  tail the VM-local log while the unit is still running
+  logs              list VM-local and Drive unit logs
   sessions          list active Colab sessions
   url               open the session in a browser
   stop              stop the named session
@@ -174,6 +206,9 @@ case "${1:-}" in
   status)   cmd_status ;;
   tail)     shift; cmd_tail "${1:-}" ;;
   head)     shift; cmd_head "${1:-}" ;;
+  local-head) shift; cmd_local_head "${1:-}" ;;
+  local-tail) shift; cmd_local_tail "${1:-}" ;;
+  logs)     cmd_logs ;;
   sessions) cmd_sessions ;;
   url)      cmd_url ;;
   stop)     cmd_stop ;;
