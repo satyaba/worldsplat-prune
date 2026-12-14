@@ -173,3 +173,29 @@ def test_aggregate_rebuilds_metrics_csv(tmp_path: Path):
     assert rows[0]["Run ID"] == "semantic_sciart"
     assert rows[0]["GPU"] == "NVIDIA L4"
     assert float(rows[0]["Train PSNR band"]) == 18.0
+
+
+def test_eval_protocol_change_only_resets_eval_units(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    state = sj.State(cfg)
+    base = {
+        "git_sha": "sha1",
+        "model": {"sha256": "m1"},
+        "data": {"digest": "d1"},
+        "eval_protocol": {"backend": "gsplat"},
+    }
+    state.data["run_meta"] = base
+    state.update("select:semantic", state="done")
+    state.update("eval:semantic_sciart", state="done")
+    state.save()
+
+    changed = dict(base)
+    changed["eval_protocol"] = {"backend": "inria"}
+    sj._apply_meta_change(cfg, state, changed)
+    assert state.unit("select:semantic")["state"] == "done"
+    assert state.unit("eval:semantic_sciart")["state"] == "pending"
+
+    changed2 = dict(changed)
+    changed2["git_sha"] = "sha2"
+    sj._apply_meta_change(cfg, state, changed2)
+    assert state.unit("select:semantic")["state"] == "pending"

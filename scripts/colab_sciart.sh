@@ -46,7 +46,7 @@ ensure_session() {
 }
 
 launch() {
-  local extra=()
+  local extra=(--env "SCIART_DRIVE_HOME=${DRIVE_HOME}")
   if [[ -n "${PHASE}" ]]; then
     extra+=(--env "SCIART_PHASE=${PHASE}")
   fi

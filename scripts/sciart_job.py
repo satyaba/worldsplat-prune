@@ -1125,7 +1125,8 @@ def _first_existing(paths: Iterable[Path]) -> Optional[Path]:
 
 
 def _ensure_model(cfg: Config) -> None:
-    if (cfg.model_dir / "cameras.json").exists():
+    if ((cfg.model_dir / "cameras.json").exists()
+            and (cfg.model_dir / "point_cloud").exists()):
         return
     zip_path = _first_existing(_zip_candidates(cfg))
     if zip_path is None:
@@ -1181,6 +1182,9 @@ def _ensure_dataset(cfg: Config) -> None:
                                  if p.is_dir()]
                         if found:
                             copy_tree_missing(found[0], images)
+        if cfg.with_images and not images.exists():
+            _log("warning: dataset/images is absent; eval will fail without GT "
+                 "frames")
         return
 
     src_dir = _first_existing(_dataset_dir_candidates(cfg))
@@ -1910,6 +1914,13 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
         if _local_ok(cfg, u) and not _drive_ok(cfg, u):
             _log(f"sync {u.uid}")
             _sync_unit(cfg, state, u)
+        if (state.data.get("run_meta") and _local_ok(cfg, u)
+                and _drive_ok(cfg, u)
+                and state.unit(u.uid).get("fingerprint")
+                == _unit_fingerprint(cfg, state, u)):
+            if state.unit(u.uid).get("state") != "done":
+                state.update(u.uid, state="done", error=None,
+                             finished=now_iso())
         _copy_log(cfg, u)
     state.save()
     write_manifest(cfg, state)
