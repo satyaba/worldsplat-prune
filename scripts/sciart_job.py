@@ -947,6 +947,7 @@ def _ensure_drive(cfg: Config) -> None:
 def _check_extensions(cfg: Config) -> bool:
     code = (
         "import json, torch\n"
+        "import plyfile, cv2\n"
         "import simple_knn._C\n"
         "import diff_gaussian_rasterization\n"
         "print(json.dumps({'torch': torch.__version__, 'cuda': torch.version.cuda}))\n"
