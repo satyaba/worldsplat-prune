@@ -1165,48 +1165,38 @@ def _ensure_dataset(cfg: Config) -> None:
     def essentials_ok(p: Path) -> bool:
         return (p / "sparse" / "0").exists() and (p / "semantic_composite").exists()
 
-    if essentials_ok(cfg.dataset_dir):
-        src_dir = _first_existing(_dataset_dir_candidates(cfg))
-        images = cfg.dataset_dir / "images"
-        if cfg.with_images and not images.exists():
-            src_images = (src_dir / "images") if src_dir is not None else None
-            if src_images is not None and src_images.exists():
-                _log(f"restoring dataset/images from {src_images} "
-                     f"(eval needs GT frames)")
-                shutil.copytree(src_images, images)
-            else:
-                zip_path = _first_existing(_dataset_zip_candidates(cfg))
-                if zip_path is not None:
-                    _log(f"extracting dataset/images from {zip_path}")
-                    with zipfile.ZipFile(zip_path) as z:
-                        keep = [n for n in z.namelist() if "/images/" in n]
-                    if keep:
-                        with zipfile.ZipFile(zip_path) as z:
-                            z.extractall(cfg.run_root, members=keep)
-                        found = [p for p in cfg.run_root.glob("*/images")
-                                 if p.is_dir()]
-                        if found:
-                            copy_tree_missing(found[0], images)
-        if cfg.with_images and not images.exists():
-            _log("warning: dataset/images is absent; eval will fail without GT "
-                 "frames")
-        return
-
     src_dir = _first_existing(_dataset_dir_candidates(cfg))
+    images = cfg.dataset_dir / "images"
+
     if src_dir is not None:
+        # copy_tree_missing is resumable: it fills in files from an interrupted
+        # earlier restore and skips identical sizes.  This is important for the
+        # multi-thousand-frame images/ tree.
         for sub in ("sparse", "semantic_composite"):
             src = src_dir / sub
-            dst = cfg.dataset_dir / sub
-            if src.exists() and not dst.exists():
+            if src.exists():
                 _log(f"restoring dataset/{sub} from {src}")
-                shutil.copytree(src, dst)
-        if cfg.with_images:
-            src = src_dir / "images"
-            dst = cfg.dataset_dir / "images"
-            if src.exists() and not dst.exists():
-                _log(f"restoring dataset/images from {src} (eval needs GT frames)")
-                shutil.copytree(src, dst)
-    else:
+                copy_tree_missing(src, cfg.dataset_dir / sub)
+        if cfg.with_images and (src_dir / "images").exists():
+            _log(f"restoring dataset/images from {src_dir / 'images'} "
+                 f"(eval needs GT frames)")
+            copy_tree_missing(src_dir / "images", images)
+
+    if cfg.with_images and not images.exists():
+        zip_path = _first_existing(_dataset_zip_candidates(cfg))
+        if zip_path is not None:
+            _log(f"extracting dataset/images from {zip_path}")
+            with zipfile.ZipFile(zip_path) as z:
+                keep = [n for n in z.namelist() if "/images/" in n]
+            if keep:
+                with zipfile.ZipFile(zip_path) as z:
+                    z.extractall(cfg.run_root, members=keep)
+                found = [p for p in cfg.run_root.glob("*/images")
+                         if p.is_dir()]
+                if found:
+                    copy_tree_missing(found[0], images)
+
+    if not essentials_ok(cfg.dataset_dir):
         zip_path = _first_existing(_dataset_zip_candidates(cfg))
         if zip_path is None:
             raise FileNotFoundError(
@@ -1234,15 +1224,24 @@ def _ensure_dataset(cfg: Config) -> None:
                  if p.is_dir()]
         if found:
             cfg.dataset_dir = found[0]
+            images = cfg.dataset_dir / "images"
             _log(f"dataset located at {cfg.dataset_dir}")
         else:
             raise FileNotFoundError(
                 f"restored dataset but no */sparse/0 under {cfg.run_root}")
+
     n_labels = len(list((cfg.dataset_dir / "semantic_composite").glob("*.npy")))
     _log(f"dataset ready: {cfg.dataset_dir} | labels={n_labels}")
-    if cfg.with_images and not (cfg.dataset_dir / "images").exists():
-        _log("warning: dataset/images is absent; --no_images eval still loads "
-             "GT frames on demand, so eval will fail without them")
+    if cfg.with_images:
+        if not images.exists():
+            _log("warning: dataset/images is absent; --no_images eval still "
+                 "loads GT frames on demand, so eval will fail without them")
+        elif src_dir is not None and (src_dir / "images").exists():
+            n_src = sum(1 for p in (src_dir / "images").rglob("*") if p.is_file())
+            n_dst = sum(1 for p in images.rglob("*") if p.is_file())
+            if n_src > n_dst:
+                _log(f"warning: images restore is incomplete "
+                     f"({n_dst}/{n_src} files); re-run setup to finish it")
 
 
 def _ensure_cfg_args(cfg: Config) -> None:
