@@ -125,6 +125,16 @@ cmd_tail() {
   tail -n 80 "${local_log}"
 }
 
+cmd_head() {
+  need_colab
+  local unit="${1:-}"
+  [[ -n "${unit}" ]] || die "usage: $0 head <unit>"
+  local remote="${JOB_DIR}/logs/${unit}.log"
+  local local_log="${TMPDIR:-/tmp}/sciart_${unit}.log"
+  colab download -s "${SESSION}" "${remote}" "${local_log}"
+  head -n 60 "${local_log}"
+}
+
 cmd_stop() {
   need_colab
   colab stop -s "${SESSION}"
@@ -143,6 +153,7 @@ commands:
   resume [L4|A100]  stop the old session, then start with --force
   status            download and print the Drive status dashboard
   tail <unit>       download and tail one unit log (e.g. select:semantic)
+  head <unit>       download and show the start of a unit log
   sessions          list active Colab sessions
   url               open the session in a browser
   stop              stop the named session
@@ -162,6 +173,7 @@ case "${1:-}" in
   resume)   shift; cmd_resume "${1:-}" ;;
   status)   cmd_status ;;
   tail)     shift; cmd_tail "${1:-}" ;;
+  head)     shift; cmd_head "${1:-}" ;;
   sessions) cmd_sessions ;;
   url)      cmd_url ;;
   stop)     cmd_stop ;;
